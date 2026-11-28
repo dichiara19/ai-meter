@@ -224,6 +224,7 @@ namespace AIMeter
                     status = L.T("Couldn't update. Try again from the Microsoft Store.");
                     action = Button(L.T("Open the Store"), () => Process.Start("ms-windows-store://downloadsandupdates"), false);
                     break;
+                default: break;   // Idle: nothing asked yet, the opening text and button stand.
             }
             return Row(Ui.Glyph("\uE895", 20, "Text"), "Microsoft Store", status, action);
         }
