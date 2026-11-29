@@ -126,6 +126,7 @@ namespace AIMeter
         /// </summary>
         private static FrameworkElement Monogram(string id, double size)
         {
+            if (id == "modal") return ModalMark(size);
             string text = MonogramText(id);
             var b = new Border { Width = size, Height = size, CornerRadius = new CornerRadius(size * 0.24), VerticalAlignment = VerticalAlignment.Center };
             bool hasBrand = new[] { "claude", "openai", "copilot", "antigravity", "grok", "modal" }.Contains(id) || Definitions.Get(id) != null;
@@ -135,6 +136,32 @@ namespace AIMeter
             {
                 Text = text, Foreground = Brushes.White, FontWeight = FontWeights.Bold, FontSize = size * (text.Length > 1 ? 0.44 : 0.58),
                 HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center,
+            };
+            return b;
+        }
+
+        /// <summary>
+        /// Modal's mark drawn as a path: a capital M of two strokes tilted towards each other (two prisms, as Modal's
+        /// brand describes it), white on the brand green. A drawn mark stays readable at the pill's 16 pixels, where
+        /// the "Mo" letters did not.
+        /// </summary>
+        private static FrameworkElement ModalMark(double size)
+        {
+            var b = new Border { Width = size, Height = size, CornerRadius = new CornerRadius(size * 0.24), VerticalAlignment = VerticalAlignment.Center };
+            b.SetResourceReference(Border.BackgroundProperty, BrandBrush("modal"));
+            b.Child = new System.Windows.Shapes.Path
+            {
+                Width = size * 0.82,
+                Height = size * 0.82,
+                Stretch = Stretch.Uniform,
+                Stroke = Brushes.White,
+                StrokeThickness = 14,
+                StrokeLineJoin = PenLineJoin.Round,
+                StrokeStartLineCap = PenLineCap.Round,
+                StrokeEndLineCap = PenLineCap.Round,
+                Data = Geometry.Parse("M 16 78 L 31 24 L 50 60 L 69 24 L 84 78"),
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
             };
             return b;
         }
