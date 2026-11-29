@@ -225,6 +225,7 @@ namespace AIMeter
                 case "modal":
                     rows.Add(Row(null, L.T("Modal CLI sign-in"),
                         L.T("Uses the Modal CLI sign-in in ~/.modal.toml, which the CLI renews."), null));
+                    rows.Add(BudgetRow("modal"));
                     break;
                 case "local":
                     rows.Add(Row(null, L.T("Coding agent sessions"), L.T("OpenCode, Pi and other terminal agents: open sessions and the model each one uses, read from their local files"),
@@ -235,7 +236,7 @@ namespace AIMeter
                     break;
             }
             var def2 = Definitions.Get(id);
-            if (def2 != null && Json.Obj(def2.Raw, "spend") != null) rows.Add(BudgetRow(def2));
+            if (def2 != null && Json.Obj(def2.Raw, "spend") != null) rows.Add(BudgetRow(def2.Id));
             // A catalogue-only service never reaches the pill, so it has nothing to choose here.
             if (def2 == null || !def2.CatalogueOnly)
             {
@@ -292,11 +293,11 @@ namespace AIMeter
         }
 
         /// <summary>Edit a credit service's budget amount and period; an empty amount disables it.</summary>
-        private FrameworkElement BudgetRow(ServiceDefinition d)
+        private FrameworkElement BudgetRow(string id)
         {
             double amount;
             string period;
-            bool has = SpendTracker.Budget(S, d.Id, out amount, out period);
+            bool has = SpendTracker.Budget(S, id, out amount, out period);
             var box = new TextBox { Width = 80, FontSize = 14, BorderThickness = new Thickness(0), Background = Brushes.Transparent, Padding = new Thickness(0), Text = has ? amount.ToString("0.##", L.Culture) : "" };
             box.SetResourceReference(Control.ForegroundProperty, "Text");
             box.SetResourceReference(TextBox.CaretBrushProperty, "Text");
@@ -313,10 +314,10 @@ namespace AIMeter
                 string t = box.Text.Trim().Replace("$", "").Replace("€", "");
                 bool ok = double.TryParse(t, NumberStyles.Float, L.Culture, out a) || double.TryParse(t, NumberStyles.Float, CultureInfo.InvariantCulture, out a);
                 string before;
-                S.Budgets.TryGetValue(d.Id, out before);
+                S.Budgets.TryGetValue(id, out before);
                 string after = ok && a > 0 ? a.ToString("R", CultureInfo.InvariantCulture) + "|" + chosen : null;
                 if (after == before) return;
-                if (after == null) S.Budgets.Remove(d.Id); else S.Budgets[d.Id] = after;
+                if (after == null) S.Budgets.Remove(id); else S.Budgets[id] = after;
                 Changed();
                 C.RefreshNow();
             };
