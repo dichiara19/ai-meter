@@ -78,8 +78,8 @@ namespace AIMeter
             var w = noBar.Windows[0];
             Assert(w.NoBar == true, "A null allowance did not set NoBar.");
             Assert(w.Budget == false, "A null allowance did not set Budget to false.");
-            Assert(w.Spent != null && w.Spent.Limit == 0 && w.Spent.Used == 15 && w.Spent.Currency == "USD",
-                "A null allowance did not set Spent correctly: " + (w.Spent == null ? "null" : w.Spent.Used + "/" + w.Spent.Limit));
+            Assert(w.Spent == null && w.RightText != null && w.RightText.Contains("15"),
+                "A null allowance did not show the amount as standalone text: " + (w.RightText ?? "null"));
             Assert(w.HasPercent == false, "A null allowance did not set HasPercent to false.");
             Assert(w.Amount == 15 && w.AmountUnit == "USD", "A null allowance did not keep the metered amount.");
         }

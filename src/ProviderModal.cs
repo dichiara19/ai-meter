@@ -134,9 +134,10 @@ namespace AIMeter
             }
             else
             {
+                // No budget set: a standalone amount, shown as text (RightText), not as money "left" of a zero limit.
                 w.NoBar = true;
                 w.Budget = false;
-                w.Spent = new Money { Used = metered.Value, Currency = "USD" };
+                w.RightText = money.Format(metered.Value);
             }
 
             var detail = new List<string>();
