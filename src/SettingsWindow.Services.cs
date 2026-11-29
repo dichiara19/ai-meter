@@ -224,7 +224,7 @@ namespace AIMeter
                     break;
                 case "modal":
                     rows.Add(Row(null, L.T("Modal CLI sign-in"),
-                        L.T("Uses the Modal CLI sign-in in ~/.modal.toml, which the CLI renews"), null));
+                        L.T("Uses the Modal CLI sign-in in ~/.modal.toml, which the CLI renews."), null));
                     break;
                 case "local":
                     rows.Add(Row(null, L.T("Coding agent sessions"), L.T("OpenCode, Pi and other terminal agents: open sessions and the model each one uses, read from their local files"),
