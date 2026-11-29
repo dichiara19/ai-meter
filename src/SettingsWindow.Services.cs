@@ -31,6 +31,7 @@ namespace AIMeter
             yield return new Service { Id = "copilot", Name = "GitHub Copilot", Logo = Ui.Logo("copilot", 28), On = S.CopilotEnabled, Set = v => S.CopilotEnabled = v };
             yield return new Service { Id = "antigravity", Name = "Google Antigravity", Logo = Ui.Logo("antigravity", 28), On = S.AntigravityEnabled, Set = v => S.AntigravityEnabled = v };
             yield return new Service { Id = "grok", Name = "Grok", Logo = Ui.Logo("grok", 28), On = S.GrokEnabled, Set = v => S.GrokEnabled = v };
+            yield return new Service { Id = "modal", Name = "Modal", Logo = Ui.Logo("modal", 28), On = S.ModalEnabled, Set = v => S.ModalEnabled = v };
             foreach (var def in Definitions.All)
             {
                 var d = def;
@@ -170,6 +171,8 @@ namespace AIMeter
                     return Found(AntigravityProvider.Detected()) + L.T("5-hour and weekly quotas of the Google AI plan in Antigravity, per model group, read with the Antigravity CLI sign-in");
                 case "grok":
                     return Found(GrokProvider.Detected()) + L.T("Weekly credits of your Grok subscription, as grok.com shows them, read with the Grok CLI sign-in.");
+                case "modal":
+                    return Found(ModalProvider.Detected()) + L.T("Metered and billed spend of your Modal workspace in the current monthly cycle, read with the Modal CLI sign-in.");
                 case "local":
                     return L.T("Models loaded by Ollama, LM Studio, llama.cpp, llama-swap and vLLM, on Windows and in WSL: video memory, context and requests in progress");
             }
@@ -218,6 +221,10 @@ namespace AIMeter
                 case "grok":
                     rows.Add(Row(null, L.T("Grok CLI sign-in"),
                         L.T("Uses the Grok CLI sign-in, which the CLI renews. When the card asks for it, sign in again in the Grok CLI."), null));
+                    break;
+                case "modal":
+                    rows.Add(Row(null, L.T("Modal CLI sign-in"),
+                        L.T("Uses the Modal CLI sign-in in ~/.modal.toml, which the CLI renews. When the card asks for it, run 'modal setup' in the Modal CLI."), null));
                     break;
                 case "local":
                     rows.Add(Row(null, L.T("Coding agent sessions"), L.T("OpenCode, Pi and other terminal agents: open sessions and the model each one uses, read from their local files"),
@@ -419,6 +426,7 @@ namespace AIMeter
                 case "copilot": return CopilotProvider.Detected();
                 case "antigravity": return AntigravityProvider.Detected();
                 case "grok": return GrokProvider.Detected();
+                case "modal": return ModalProvider.Detected();
             }
             var d = Definitions.Get(id);
             return d != null && d.Detected();
