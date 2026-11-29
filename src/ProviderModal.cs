@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
+using System.Net;
 using System.Text;
 
 namespace AIMeter
@@ -12,15 +13,11 @@ namespace AIMeter
     /// there is no GraphQL and no REST transcoding in modal_proto/api.proto), so the only JSON surface is the
     /// installed Modal CLI: 'modal billing summary --json', which signs in with its own credentials in
     /// ~\.modal.toml — AI Meter never reads or sends them. A workspace budget exists only per environment in the
-    /// dashboard's own gRPC call (EnvironmentGetBudget) and in no CLI output, so the allowance shown is the Starter
-    /// plan's $30 of monthly credits unless the user sets a monthly budget for "modal" in Settings
-    /// ("Budgets":{"modal":"&lt;amount&gt;|month"} in settings.json).
+    /// dashboard's own gRPC call (EnvironmentGetBudget) and in no CLI output, so the percentage bar appears only when
+    /// a monthly budget is set for "modal" in Settings ("Budgets":{"modal":"&lt;amount&gt;|month"} in settings.json).
     /// </summary>
     internal sealed class ModalProvider : Provider
     {
-        /// <summary>The Starter plan's monthly credit allowance in USD; Team and Enterprise differ, and override it with a monthly budget.</summary>
-        internal const double DefaultMonthlyAllowanceUsd = 30.0;
-
         private Usage live;
         private bool cliMissing;
         private bool notSignedIn;
@@ -36,12 +33,6 @@ namespace AIMeter
             return OnAnyPath("modal.exe") ?? OnAnyPath("modal.cmd") ?? OnAnyPath("modal");
         }
 
-        /// <summary>Python on the PATH, for installs that only expose the CLI as 'python -m modal'.</summary>
-        internal static string PythonPath()
-        {
-            return OnAnyPath("python.exe") ?? OnAnyPath("python");
-        }
-
         /// <summary>The program on the process, user or system (machine) PATH.</summary>
         private static string OnAnyPath(string exe)
         {
@@ -52,7 +43,6 @@ namespace AIMeter
         public static bool Detected()
         {
             return CliPath() != null
-                || (PythonPath() != null && File.Exists(Path.Combine(Probe.Home, ".modal.toml")))
                 || File.Exists(Path.Combine(Probe.Home, ".modal.toml"))
                 || !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("MODAL_TOKEN_ID"));
         }
@@ -63,7 +53,7 @@ namespace AIMeter
         {
             var st = new ProviderState { Id = "modal", Name = "Modal" };
             double interval = p.SavingPower ? 30 : 10;
-            if ((DateTime.Now - fetchedAt).TotalMinutes >= interval)
+            if (p.AllowNetwork && (DateTime.Now - fetchedAt).TotalMinutes >= interval && NetworkBackoff.Ready("modal"))
             {
                 fetchedAt = DateTime.Now;
                 Refresh();
@@ -74,31 +64,39 @@ namespace AIMeter
             return st;
         }
 
-        /// <summary>Runs the CLI once; its own credentials answer, AI Meter's none. Without a console script on the PATH the module form 'python -m modal' is used.</summary>
+        /// <summary>Runs the CLI once; its own credentials answer, AI Meter's none.</summary>
         internal void Refresh()
         {
-            string exe = CliPath(), args = "billing summary --json";
-            if (exe == null)
-            {
-                exe = PythonPath();
-                args = "-m modal billing summary --json";
-            }
-            if (exe == null) { cliMissing = true; return; }
-            cliMissing = false;
+            string exe = CliPath();
+            cliMissing = exe == null;
+            if (cliMissing) return;
             notSignedIn = !File.Exists(Path.Combine(Probe.Home, ".modal.toml"))
                 && string.IsNullOrEmpty(Environment.GetEnvironmentVariable("MODAL_TOKEN_ID"));
-            string json = Probe.Run(exe, args, 30000, Encoding.UTF8);
-            var fresh = json == null ? null : Parse(json, Allowance());
-            if (fresh != null) live = fresh;
+            if (notSignedIn) return;
+            string args = "billing summary --json";
+            try
+            {
+                string json = Probe.Run(exe, args, 30000, Encoding.UTF8);
+                var fresh = json == null ? null : Parse(json, Allowance());
+                if (fresh != null) live = fresh;
+            }
+            catch (WebException e)
+            {
+                NetworkBackoff.Note("modal", e);
+            }
+            catch (Exception)
+            {
+                return;
+            }
         }
 
-        /// <summary>The monthly allowance in USD: the user's monthly budget for "modal" when one is set, else the Starter default.</summary>
-        internal static double Allowance()
+        /// <summary>The monthly allowance in USD: the user's monthly budget for "modal" when one is set, else null.</summary>
+        internal static double? Allowance()
         {
             double amount; string period;
             if (SpendTracker.Budget(Settings.Current, "modal", out amount, out period) && period == "month" && amount > 0)
                 return amount;
-            return DefaultMonthlyAllowanceUsd;
+            return null;
         }
 
         /// <summary>
@@ -108,12 +106,11 @@ namespace AIMeter
         /// allowance, as a percentage bar with the money spent and left. No value is invented: without a metered cost
         /// there is no answer. The cycle is a UTC calendar month, as the SDK computes it client-side.
         /// </summary>
-        internal static Usage Parse(string json, double allowanceUsd)
+        internal static Usage Parse(string json, double? allowanceUsd)
         {
             var doc = Json.Parse(json);
             double? metered = Number(doc, "metered_cost");
             if (!metered.HasValue || metered.Value < 0) return null;
-            if (!(allowanceUsd > 0) || double.IsNaN(allowanceUsd) || double.IsInfinity(allowanceUsd)) allowanceUsd = DefaultMonthlyAllowanceUsd;
             double? billed = Number(doc, "billed_cost");
             var money = new Money { Currency = "USD" };
 
@@ -123,14 +120,24 @@ namespace AIMeter
             {
                 Label = "Monthly usage",
                 Short = "$",
-                Budget = true,
-                Used = Math.Max(0, Math.Min(100, metered.Value / allowanceUsd * 100)),
-                Spent = new Money { Used = metered.Value, Limit = allowanceUsd, Currency = "USD" },
                 Amount = metered.Value,
                 AmountUnit = "USD",
                 StartedAt = startUtc.ToLocalTime(),
                 ResetsAt = startUtc.AddMonths(1).ToLocalTime(),
             };
+
+            if (allowanceUsd.HasValue && allowanceUsd.Value > 0 && !double.IsNaN(allowanceUsd.Value) && !double.IsInfinity(allowanceUsd.Value))
+            {
+                w.Budget = true;
+                w.Used = Math.Max(0, Math.Min(100, metered.Value / allowanceUsd.Value * 100));
+                w.Spent = new Money { Used = metered.Value, Limit = allowanceUsd.Value, Currency = "USD" };
+            }
+            else
+            {
+                w.NoBar = true;
+                w.Budget = false;
+                w.Spent = new Money { Used = metered.Value, Currency = "USD" };
+            }
 
             var detail = new List<string>();
             var breakdown = Json.Obj(doc, "metered_cost_breakdown");

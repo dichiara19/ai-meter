@@ -6,7 +6,7 @@ namespace AIMeter
     /// Modal's spend comes from the Modal CLI's 'billing summary --json' (the control plane is gRPC-only, so the CLI
     /// is the only JSON surface). The answer must give an amount only when the service sent one; costs arrive as USD
     /// decimal strings and must parse as numbers, never as text or booleans. The window is the metered cost against
-    /// the monthly allowance (default $30), as a percentage bar with the money spent and left.
+    /// the monthly allowance, as a percentage bar with the money spent and left; without a budget, the amount is shown without a bar.
     /// </summary>
     internal static class ModalTests
     {
@@ -16,7 +16,7 @@ namespace AIMeter
             test("A Modal answer without a metered cost is no answer, and a negative one neither", MissingMetered);
             test("A Modal answer that is not JSON gives no answer and never throws", Malformed);
             test("Modal costs arrive as decimal strings or as numbers, and a boolean is no cost", NumberForms);
-            test("Usage past the allowance caps the bar at 100 but keeps the real amounts, and a bad allowance falls back to the default", Allowance);
+            test("Usage past the allowance caps the bar at 100 but keeps the real amounts, and without a budget the amount is shown without a bar", Allowance);
         }
 
         private static void Assert(bool condition, string message)
@@ -30,12 +30,12 @@ namespace AIMeter
 
         private static void FullAnswer()
         {
-            var u = ModalProvider.Parse(Full, 30);
+            var u = ModalProvider.Parse(Full, 30.0);
             Assert(u != null, "A full answer gave no usage.");
             Assert(u.Windows.Count == 1, "The answer gave " + u.Windows.Count + " windows.");
             var w = u.Windows[0];
-            Assert(Math.Abs(w.Used - 12.345678901 / 30 * 100) < 1e-9, "The percentage of the allowance is wrong: " + w.Used);
-            Assert(w.Spent != null && w.Spent.Used == 12.345678901 && w.Spent.Limit == 30 && w.Spent.Currency == "USD",
+            Assert(Math.Abs(w.Used - 12.345678901 / 30.0 * 100) < 1e-9, "The percentage of the allowance is wrong: " + w.Used);
+            Assert(w.Spent != null && w.Spent.Used == 12.345678901 && w.Spent.Limit == 30.0 && w.Spent.Currency == "USD",
                 "The money spent/limit was not set: " + (w.Spent == null ? "null" : w.Spent.Used + "/" + w.Spent.Limit));
             Assert(w.Amount == 12.345678901 && w.AmountUnit == "USD", "The metered amount was not read.");
             Assert(!w.NoBar && w.RightText == null && w.HasPercent, "The bar with its percentage is not shown.");
@@ -47,36 +47,41 @@ namespace AIMeter
 
         private static void MissingMetered()
         {
-            Assert(ModalProvider.Parse("{\"billed_cost\":\"1.0\"}", 30) == null, "An answer without metered_cost gave a window.");
-            Assert(ModalProvider.Parse("{\"metered_cost\":\"-1.0\"}", 30) == null, "A negative metered cost gave a window.");
-            Assert(ModalProvider.Parse("{\"metered_cost\":null}", 30) == null, "A null metered cost gave a window.");
+            Assert(ModalProvider.Parse("{\"billed_cost\":\"1.0\"}", 30.0) == null, "An answer without metered_cost gave a window.");
+            Assert(ModalProvider.Parse("{\"metered_cost\":\"-1.0\"}", 30.0) == null, "A negative metered cost gave a window.");
+            Assert(ModalProvider.Parse("{\"metered_cost\":null}", 30.0) == null, "A null metered cost gave a window.");
         }
 
         private static void Malformed()
         {
-            Assert(ModalProvider.Parse("not json", 30) == null, "Non-JSON gave a window.");
-            Assert(ModalProvider.Parse("[1,2]", 30) == null, "A JSON array gave a window.");
-            Assert(ModalProvider.Parse("", 30) == null, "Empty text gave a window.");
-            Assert(ModalProvider.Parse(null, 30) == null, "Null gave a window.");
+            Assert(ModalProvider.Parse("not json", 30.0) == null, "Non-JSON gave a window.");
+            Assert(ModalProvider.Parse("[1,2]", 30.0) == null, "A JSON array gave a window.");
+            Assert(ModalProvider.Parse("", 30.0) == null, "Empty text gave a window.");
+            Assert(ModalProvider.Parse(null, 30.0) == null, "Null gave a window.");
         }
 
         private static void NumberForms()
         {
-            var u = ModalProvider.Parse("{\"metered_cost\":7.5,\"billed_cost\":0}", 30);
+            var u = ModalProvider.Parse("{\"metered_cost\":7.5,\"billed_cost\":0}", 30.0);
             Assert(u != null && u.Windows[0].Amount == 7.5, "A numeric metered cost was not read.");
-            Assert(ModalProvider.Parse("{\"metered_cost\":true}", 30) == null, "A boolean metered cost gave a window.");
-            Assert(ModalProvider.Parse("{\"metered_cost\":\"high\"}", 30) == null, "A text metered cost gave a window.");
+            Assert(ModalProvider.Parse("{\"metered_cost\":true}", 30.0) == null, "A boolean metered cost gave a window.");
+            Assert(ModalProvider.Parse("{\"metered_cost\":\"high\"}", 30.0) == null, "A text metered cost gave a window.");
         }
 
         private static void Allowance()
         {
-            var over = ModalProvider.Parse("{\"metered_cost\":\"45.5\"}", 30);
+            var over = ModalProvider.Parse("{\"metered_cost\":\"45.5\"}", 30.0);
             Assert(over != null && over.Windows[0].Used == 100, "Usage past the allowance did not cap the bar at 100.");
-            Assert(over.Windows[0].Spent.Used == 45.5 && over.Windows[0].Spent.Limit == 30, "The real amounts were lost past the allowance.");
-            var fallback = ModalProvider.Parse("{\"metered_cost\":\"15\"}", 0);
-            Assert(fallback != null && fallback.Windows[0].Spent.Limit == ModalProvider.DefaultMonthlyAllowanceUsd,
-                "A non-positive allowance did not fall back to the $30 default.");
-            Assert(Math.Abs(fallback.Windows[0].Used - 50) < 1e-9, "The default allowance percentage is wrong: " + fallback.Windows[0].Used);
+            Assert(over.Windows[0].Spent.Used == 45.5 && over.Windows[0].Spent.Limit == 30.0, "The real amounts were lost past the allowance.");
+            var noBar = ModalProvider.Parse("{\"metered_cost\":\"15\"}", null);
+            Assert(noBar != null, "A null allowance with valid metered cost gave no usage.");
+            var w = noBar.Windows[0];
+            Assert(w.NoBar == true, "A null allowance did not set NoBar.");
+            Assert(w.Budget == false, "A null allowance did not set Budget to false.");
+            Assert(w.Spent != null && w.Spent.Limit == 0 && w.Spent.Used == 15 && w.Spent.Currency == "USD",
+                "A null allowance did not set Spent correctly: " + (w.Spent == null ? "null" : w.Spent.Used + "/" + w.Spent.Limit));
+            Assert(w.HasPercent == false, "A null allowance did not set HasPercent to false.");
+            Assert(w.Amount == 15 && w.AmountUnit == "USD", "A null allowance did not keep the metered amount.");
         }
     }
 }

@@ -172,7 +172,7 @@ namespace AIMeter
                 case "grok":
                     return Found(GrokProvider.Detected()) + L.T("Weekly credits of your Grok subscription, as grok.com shows them, read with the Grok CLI sign-in.");
                 case "modal":
-                    return Found(ModalProvider.Detected()) + L.T("Metered and billed spend of your Modal workspace in the current monthly cycle, read with the Modal CLI sign-in.");
+                    return Found(ModalProvider.Detected()) + L.T("Spending of your Modal workspace this month, read with the Modal CLI");
                 case "local":
                     return L.T("Models loaded by Ollama, LM Studio, llama.cpp, llama-swap and vLLM, on Windows and in WSL: video memory, context and requests in progress");
             }
@@ -224,7 +224,7 @@ namespace AIMeter
                     break;
                 case "modal":
                     rows.Add(Row(null, L.T("Modal CLI sign-in"),
-                        L.T("Uses the Modal CLI sign-in in ~/.modal.toml, which the CLI renews. When the card asks for it, run 'modal setup' in the Modal CLI."), null));
+                        L.T("Uses the Modal CLI sign-in in ~/.modal.toml, which the CLI renews"), null));
                     break;
                 case "local":
                     rows.Add(Row(null, L.T("Coding agent sessions"), L.T("OpenCode, Pi and other terminal agents: open sessions and the model each one uses, read from their local files"),
