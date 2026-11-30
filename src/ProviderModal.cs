@@ -128,7 +128,9 @@ namespace AIMeter
 
             if (allowanceUsd.HasValue && allowanceUsd.Value > 0 && !double.IsNaN(allowanceUsd.Value) && !double.IsInfinity(allowanceUsd.Value))
             {
-                w.Budget = true;
+                // The allowance is this service's only limit, and the calendar month renews, so unused money does
+                // expire. Budget stays false: that flag is a side budget Ui.Primary skips and pace tips ignore.
+                w.Budget = false;
                 w.Used = Math.Max(0, Math.Min(100, metered.Value / allowanceUsd.Value * 100));
                 w.Spent = new Money { Used = metered.Value, Limit = allowanceUsd.Value, Currency = "USD" };
             }

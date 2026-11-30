@@ -224,7 +224,7 @@ namespace AIMeter
                     break;
                 case "modal":
                     rows.Add(Row(null, L.T("Modal CLI sign-in"),
-                        L.T("Uses the Modal CLI sign-in in ~/.modal.toml, which the CLI renews."), null));
+                        L.T("Uses the Modal CLI token saved in ~/.modal.toml by 'modal setup'."), null));
                     rows.Add(BudgetRow("modal", monthOnly: true));
                     break;
                 case "local":
@@ -298,6 +298,9 @@ namespace AIMeter
             double amount;
             string period;
             bool has = SpendTracker.Budget(S, id, out amount, out period);
+            // A month-only allowance (Modal) ignores a saved day or week, the same way ModalProvider.Allowance does.
+            // Forcing the label to "per month" while still showing that amount made the box and the allowance disagree.
+            if (monthOnly && period != "month") has = false;
             if (monthOnly) period = "month";
             var box = new TextBox { Width = 80, FontSize = 14, BorderThickness = new Thickness(0), Background = Brushes.Transparent, Padding = new Thickness(0), Text = has ? amount.ToString("0.##", L.Culture) : "" };
             box.SetResourceReference(Control.ForegroundProperty, "Text");
@@ -328,10 +331,11 @@ namespace AIMeter
                 ? new[] { Tuple.Create("month", L.T("per month")) }
                 : new[] { Tuple.Create("day", L.T("per day")), Tuple.Create("week", L.T("per week")), Tuple.Create("month", L.T("per month")) };
             var per = Combo(periods, period, v => { chosen = v; save(); });
-            return Row(null, L.T("Spending budget"),
-                L.T("An amount per day, week or month, with a notification at 80% and 95%. Leave empty for no budget.") + " "
-                + L.T("Estimated spending is shown without remaining credit, forecasts or threshold alerts."),
-                Pair(frame, per));
+            string about = monthOnly
+                ? L.T("A monthly allowance in US dollars, with a forecast and a notification at 80% and 95%. Leave empty to show this month's spending without a bar.")
+                : L.T("An amount per day, week or month, with a notification at 80% and 95%. Leave empty for no budget.") + " "
+                  + L.T("Estimated spending is shown without remaining credit, forecasts or threshold alerts.");
+            return Row(null, L.T("Spending budget"), about, Pair(frame, per));
         }
 
         /// <summary>

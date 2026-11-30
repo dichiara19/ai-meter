@@ -17,6 +17,9 @@ namespace AIMeter
             test("A Modal answer that is not JSON gives no answer and never throws", Malformed);
             test("Modal costs arrive as decimal strings or as numbers, and a boolean is no cost", NumberForms);
             test("Usage past the allowance caps the bar at 100 but keeps the real amounts, and without a budget the amount is shown without a bar", Allowance);
+            test("A budgeted Modal window is the default limit, and one without a budget is a balance", PrimaryLimit);
+            test("Modal's allowance is only a positive monthly budget", MonthlyAllowance);
+            test("A Modal month states its renewal as a date, and a reset within a week keeps the weekday", RenewalText);
         }
 
         private static void Assert(bool condition, string message)
@@ -82,6 +85,66 @@ namespace AIMeter
                 "A null allowance did not show the amount as standalone text: " + (w.RightText ?? "null"));
             Assert(w.HasPercent == false, "A null allowance did not set HasPercent to false.");
             Assert(w.Amount == 15 && w.AmountUnit == "USD", "A null allowance did not keep the metered amount.");
+        }
+
+        /// <summary>
+        /// The allowance is Modal's only limit. It has to be the pill, tray and settings default (Ui.Primary), and it
+        /// must not be flagged as a side budget: those are skipped, and they get no pace or unused-credit tips.
+        /// Without an allowance there is no percentage, so the amount is the balance instead.
+        /// </summary>
+        private static void PrimaryLimit()
+        {
+            var budgeted = ModalProvider.Parse("{\"metered_cost\":\"12\"}", 30.0);
+            Assert(budgeted != null, "A budgeted answer gave no usage.");
+            var w = budgeted.Windows[0];
+            Assert(Ui.Primary(budgeted) == w, "A budgeted Modal window was not the default limit.");
+            Assert(!w.Budget && w.HasPercent && w.Spent != null && w.ResetsAt.HasValue && w.Length.HasValue && w.Length.Value.TotalDays >= 28,
+                "The budgeted window is not a renewing monthly limit pace and tips can use.");
+            var state = new ProviderState { Id = "modal", Name = "Modal", Usage = budgeted };
+            Assert(Ui.Primary(state) == w, "The provider's default limit was not the budgeted window.");
+
+            var plain = ModalProvider.Parse("{\"metered_cost\":\"12\"}", null);
+            Assert(plain != null && Ui.Primary(plain) == null, "Spending without a budget was treated as a percentage limit.");
+            var open = new ProviderState { Id = "modal", Name = "Modal", Usage = plain };
+            Assert(Ui.Primary(open) == null && Ui.Balance(open) == plain.Windows[0],
+                "Spending without a budget was not shown as the balance.");
+        }
+
+        private static void MonthlyAllowance()
+        {
+            Settings.Current.Budgets["modal"] = "25|month";
+            Assert(ModalProvider.Allowance() == 25, "A monthly budget was not the allowance.");
+            Settings.Current.Budgets["modal"] = "10.5|month";
+            Assert(ModalProvider.Allowance() == 10.5, "A fractional monthly budget was not the allowance.");
+            Settings.Current.Budgets["modal"] = "10|week";
+            Assert(ModalProvider.Allowance() == null, "A weekly budget was treated as the monthly allowance.");
+            Settings.Current.Budgets["modal"] = "10|day";
+            Assert(ModalProvider.Allowance() == null, "A daily budget was treated as the monthly allowance.");
+            Settings.Current.Budgets["modal"] = "0|month";
+            Assert(ModalProvider.Allowance() == null, "A zero budget was an allowance.");
+            Settings.Current.Budgets.Remove("modal");
+            Assert(ModalProvider.Allowance() == null, "No budget still produced an allowance.");
+        }
+
+        private static void RenewalText()
+        {
+            var plain = ModalProvider.Parse("{\"metered_cost\":\"15\"}", null);
+            Assert(plain != null && plain.Windows[0].Spent == null, "The no-budget window was not a plain amount.");
+            var month = plain.Windows[0];
+            string dated = L.F("renews {0}", month.ResetsAt.Value.ToString("d MMM", L.Culture));
+            Assert(Ui.ResetText(month, plain) == dated, "A month with no budget did not use the date: " + Ui.ResetText(month, plain));
+
+            var budgeted = ModalProvider.Parse("{\"metered_cost\":\"12\"}", 30.0);
+            var money = budgeted.Windows[0];
+            string moneyDated = L.F("renews {0}", money.ResetsAt.Value.ToString("d MMM", L.Culture));
+            Assert(Ui.ResetText(money, budgeted) == moneyDated, "A budgeted month did not use the date: " + Ui.ResetText(money, budgeted));
+
+            var week = new UsageWindow { Label = "Week", Short = UsageWindow.ShortWeek, StartedAt = DateTime.Now, ResetsAt = DateTime.Now.AddDays(6) };
+            string weekText = Ui.ResetText(week, null);
+            Assert(weekText.StartsWith("resets ") && weekText.IndexOf(week.ResetsAt.Value.ToString("d MMM", L.Culture)) < 0,
+                "A reset within a week used the calendar date: " + weekText);
+            var session = new UsageWindow { StartedAt = DateTime.Now, ResetsAt = DateTime.Now.AddHours(3) };
+            Assert(Ui.ResetText(session, null).Contains("→"), "A short session lost its time span: " + Ui.ResetText(session, null));
         }
     }
 }
