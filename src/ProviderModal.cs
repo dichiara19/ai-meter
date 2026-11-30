@@ -2,7 +2,6 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
-using System.Net;
 using System.Text;
 
 namespace AIMeter
@@ -21,6 +20,7 @@ namespace AIMeter
         private Usage live;
         private bool cliMissing;
         private bool notSignedIn;
+        private bool failed;     // The last run of the CLI gave no answer: it could not start, timed out or printed an error.
         private DateTime fetchedAt = DateTime.MinValue;
 
         public override string Id { get { return "modal"; } }
@@ -42,9 +42,13 @@ namespace AIMeter
         /// <summary>Modal CLI installed, or a token configured in ~\.modal.toml or the environment.</summary>
         public static bool Detected()
         {
-            return CliPath() != null
-                || File.Exists(Path.Combine(Probe.Home, ".modal.toml"))
-                || !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("MODAL_TOKEN_ID"));
+            return CliPath() != null || SignedIn();
+        }
+
+        /// <summary>A token for the CLI: ~\.modal.toml, written by 'modal setup', or MODAL_TOKEN_ID. Its contents are not read.</summary>
+        private static bool SignedIn()
+        {
+            return File.Exists(Path.Combine(Probe.Home, ".modal.toml")) || !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("MODAL_TOKEN_ID"));
         }
 
         public override void InvalidateNetwork() { fetchedAt = DateTime.MinValue; }
@@ -52,7 +56,9 @@ namespace AIMeter
         public override ProviderState Collect(Probe p)
         {
             var st = new ProviderState { Id = "modal", Name = "Modal" };
-            double interval = p.SavingPower ? 30 : 10;
+            // A month's spend moves slowly, and each read starts the Python CLI, which costs far more than an HTTP
+            // request: every 30 minutes, every hour on battery. Refresh in the panel reads it at once.
+            double interval = p.SavingPower ? 60 : 30;
             if (p.AllowNetwork && (DateTime.Now - fetchedAt).TotalMinutes >= interval && NetworkBackoff.Ready("modal"))
             {
                 fetchedAt = DateTime.Now;
@@ -61,33 +67,26 @@ namespace AIMeter
             if (live != null) st.Usage = (DateTime.Now - live.At).TotalMinutes > interval + 2 ? live.AsCache() : live;
             if (cliMissing) st.Notice = L.T("Install the Modal CLI to see your Modal usage");
             else if (notSignedIn) st.Notice = L.T("Run 'modal setup' in the Modal CLI to sign in and see your Modal usage");
+            else if (failed) st.Notice = L.T("The Modal CLI could not read your usage: run 'modal billing summary' to see why");
             return st;
         }
 
-        /// <summary>Runs the CLI once; its own credentials answer, AI Meter's none.</summary>
+        /// <summary>
+        /// Runs the CLI once; its own credentials answer, AI Meter's none. Probe.Run gives null when the CLI cannot
+        /// start or does not finish, and an error (an expired sign-in, no network) is printed instead of the JSON:
+        /// either way the last reading is kept, aged into a cached one, and the card says the CLI did not answer.
+        /// </summary>
         internal void Refresh()
         {
             string exe = CliPath();
             cliMissing = exe == null;
-            if (cliMissing) return;
-            notSignedIn = !File.Exists(Path.Combine(Probe.Home, ".modal.toml"))
-                && string.IsNullOrEmpty(Environment.GetEnvironmentVariable("MODAL_TOKEN_ID"));
-            if (notSignedIn) return;
-            string args = "billing summary --json";
-            try
-            {
-                string json = Probe.Run(exe, args, 30000, Encoding.UTF8);
-                var fresh = json == null ? null : Parse(json, Allowance());
-                if (fresh != null) live = fresh;
-            }
-            catch (WebException e)
-            {
-                NetworkBackoff.Note("modal", e);
-            }
-            catch (Exception)
-            {
-                return;
-            }
+            notSignedIn = !cliMissing && !SignedIn();
+            failed = false;
+            if (cliMissing || notSignedIn) return;
+            string json = Probe.Run(exe, "billing summary --json", 30000, Encoding.UTF8);
+            var fresh = json == null ? null : Parse(json, Allowance());
+            if (fresh != null) live = fresh;
+            else failed = true;
         }
 
         /// <summary>The monthly allowance in USD: the user's monthly budget for "modal" when one is set, else null.</summary>
@@ -148,14 +147,14 @@ namespace AIMeter
                 foreach (var kv in breakdown)
                 {
                     double? v = Number(breakdown, kv.Key);
-                    if (v.HasValue) detail.Add(kv.Key + ": " + money.Format(v.Value));
+                    if (v.HasValue) detail.Add(DetailName(kv.Key) + ": " + money.Format(v.Value));
                 }
             var adjustments = Json.Obj(doc, "adjustments");
             if (adjustments != null)
                 foreach (var kv in adjustments)
                 {
                     double? v = Number(adjustments, kv.Key);
-                    if (v.HasValue) detail.Add(kv.Key + ": " + money.Format(v.Value));
+                    if (v.HasValue) detail.Add(DetailName(kv.Key) + ": " + money.Format(v.Value));
                 }
             if (detail.Count > 0)
             {
@@ -167,6 +166,27 @@ namespace AIMeter
             u.Windows.Add(w);
             if (billed.HasValue) u.SpendNote = () => L.F("Billed this cycle after credits and adjustments: {0}", money.Format(billed.Value));
             return u;
+        }
+
+        /// <summary>
+        /// The resources and adjustments Modal names today, from its CLI's own test service: the CLI turns Modal's
+        /// display names ("Network Egress Allowance") into snake_case keys. Modal says the keys may change.
+        /// </summary>
+        private static readonly Dictionary<string, string> DetailNames = new Dictionary<string, string>
+        {
+            { "deployed_apps", "Deployed apps" }, { "ephemeral_apps", "Ephemeral apps" }, { "notebooks", "Notebooks" },
+            { "volumes", "Volumes" }, { "llm_tokens", "LLM tokens" }, { "plan_cost", "Plan cost" }, { "credits", "Credits" },
+            { "reservation_adjustment", "Reservation adjustment" }, { "free_storage", "Free storage" },
+            { "network_egress_allowance", "Network egress allowance" },
+        };
+
+        /// <summary>A key of the breakdown or the adjustments, translated when known; a new one reads as its words, in English.</summary>
+        internal static string DetailName(string key)
+        {
+            string name;
+            if (DetailNames.TryGetValue(key, out name)) return L.T(name);
+            string words = key.Replace('_', ' ').Trim();
+            return words.Length == 0 ? key : char.ToUpperInvariant(words[0]) + words.Substring(1);
         }
 
         /// <summary>A value the service sent as a JSON number or decimal string: not a boolean, which Json.Num would read as 0 or 1.</summary>

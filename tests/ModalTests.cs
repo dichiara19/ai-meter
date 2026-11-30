@@ -20,6 +20,7 @@ namespace AIMeter
             test("A budgeted Modal window is the default limit, and one without a budget is a balance", PrimaryLimit);
             test("Modal's allowance is only a positive monthly budget", MonthlyAllowance);
             test("A Modal month states its renewal as a date, and a reset within a week keeps the weekday", RenewalText);
+            test("Modal's resources and adjustments are named in the interface language, and a new one in its own words", DetailNames);
         }
 
         private static void Assert(bool condition, string message)
@@ -28,8 +29,8 @@ namespace AIMeter
         }
 
         private const string Full = "{\"metered_cost\":\"12.345678901\",\"billed_cost\":\"0.987654321\","
-            + "\"adjustments\":{\"credits\":\"-30.000000000\",\"plan\":\"-8.333333333\",\"network_egress_allowance\":\"-0.5\"},"
-            + "\"metered_cost_breakdown\":{\"deployed\":\"10.0\",\"ephemeral\":\"1.2\",\"volume\":\"0.3\",\"tokens\":\"0.845678901\"}}";
+            + "\"adjustments\":{\"credits\":\"-30.000000000\",\"plan_cost\":\"-8.333333333\",\"network_egress_allowance\":\"-0.5\"},"
+            + "\"metered_cost_breakdown\":{\"deployed_apps\":\"10.0\",\"ephemeral_apps\":\"1.2\",\"volumes\":\"0.3\",\"gpu_h100\":\"0.845678901\"}}";
 
         private static void FullAnswer()
         {
@@ -45,7 +46,8 @@ namespace AIMeter
             Assert(w.StartedAt.HasValue && w.ResetsAt.HasValue && w.ResetsAt.Value > w.StartedAt.Value
                 && (w.ResetsAt.Value - w.StartedAt.Value).TotalDays >= 28, "The cycle boundaries are wrong.");
             Assert(u.SpendNote != null && u.SpendNote().Contains("0.99"), "The billed note was not set: " + (u.SpendNote == null ? "null" : u.SpendNote()));
-            Assert(w.Detail != null && w.Detail().Contains("credits") && w.Detail().Contains("deployed"), "The detail was not set.");
+            Assert(w.Detail != null && w.Detail().Contains("Credits: ") && w.Detail().Contains("Deployed apps: ") && w.Detail().Contains("Gpu h100: "),
+                "The detail does not name each part in words: " + (w.Detail == null ? "null" : w.Detail()));
         }
 
         private static void MissingMetered()
@@ -124,6 +126,19 @@ namespace AIMeter
             Assert(ModalProvider.Allowance() == null, "A zero budget was an allowance.");
             Settings.Current.Budgets.Remove("modal");
             Assert(ModalProvider.Allowance() == null, "No budget still produced an allowance.");
+        }
+
+        private static void DetailNames()
+        {
+            Assert(ModalProvider.DetailName("network_egress_allowance") == "Network egress allowance" && ModalProvider.DetailName("llm_tokens") == "LLM tokens",
+                "A known key is not named in words.");
+            Assert(ModalProvider.DetailName("sandbox_gpu_time") == "Sandbox gpu time" && ModalProvider.DetailName("_") == "_", "A new key is not read as its words.");
+            try
+            {
+                L.Init("it");
+                Assert(ModalProvider.DetailName("credits") == "Crediti" && ModalProvider.DetailName("free_storage") == "Spazio di archiviazione gratuito", "A known key is not translated.");
+            }
+            finally { L.Init("en"); }
         }
 
         private static void RenewalText()
