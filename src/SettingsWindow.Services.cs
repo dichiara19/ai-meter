@@ -225,7 +225,7 @@ namespace AIMeter
                 case "modal":
                     rows.Add(Row(null, L.T("Modal CLI sign-in"),
                         L.T("Uses the Modal CLI sign-in in ~/.modal.toml, which the CLI renews."), null));
-                    rows.Add(BudgetRow("modal"));
+                    rows.Add(BudgetRow("modal", monthOnly: true));
                     break;
                 case "local":
                     rows.Add(Row(null, L.T("Coding agent sessions"), L.T("OpenCode, Pi and other terminal agents: open sessions and the model each one uses, read from their local files"),
@@ -293,11 +293,12 @@ namespace AIMeter
         }
 
         /// <summary>Edit a credit service's budget amount and period; an empty amount disables it.</summary>
-        private FrameworkElement BudgetRow(string id)
+        private FrameworkElement BudgetRow(string id, bool monthOnly = false)
         {
             double amount;
             string period;
             bool has = SpendTracker.Budget(S, id, out amount, out period);
+            if (monthOnly) period = "month";
             var box = new TextBox { Width = 80, FontSize = 14, BorderThickness = new Thickness(0), Background = Brushes.Transparent, Padding = new Thickness(0), Text = has ? amount.ToString("0.##", L.Culture) : "" };
             box.SetResourceReference(Control.ForegroundProperty, "Text");
             box.SetResourceReference(TextBox.CaretBrushProperty, "Text");
@@ -323,10 +324,10 @@ namespace AIMeter
             };
             box.LostFocus += (o, e) => save();
             box.KeyDown += (o, e) => { if (e.Key == Key.Enter) save(); };
-            var per = Combo(new[]
-            {
-                Tuple.Create("day", L.T("per day")), Tuple.Create("week", L.T("per week")), Tuple.Create("month", L.T("per month")),
-            }, period, v => { chosen = v; save(); });
+            var periods = monthOnly
+                ? new[] { Tuple.Create("month", L.T("per month")) }
+                : new[] { Tuple.Create("day", L.T("per day")), Tuple.Create("week", L.T("per week")), Tuple.Create("month", L.T("per month")) };
+            var per = Combo(periods, period, v => { chosen = v; save(); });
             return Row(null, L.T("Spending budget"),
                 L.T("An amount per day, week or month, with a notification at 80% and 95%. Leave empty for no budget.") + " "
                 + L.T("Estimated spending is shown without remaining credit, forecasts or threshold alerts."),
