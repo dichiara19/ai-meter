@@ -131,6 +131,13 @@ namespace AIMeter
             return sessions;
         }
 
+        /// <summary>Safely URL-decodes a string, falling back to the original if decoding fails.</summary>
+        private static string SafeUnescape(string encoded)
+        {
+            try { return Uri.UnescapeDataString(encoded); }
+            catch (UriFormatException) { return encoded; }
+        }
+
         /// <summary>
         /// One session folder, or null when it is older than the cutoff. Only summary.json and the tail of
         /// events.jsonl are touched, never any other file of the CLI's folder; a locked or transient file
@@ -142,10 +149,15 @@ namespace AIMeter
             {
                 var summaryFile = new FileInfo(Path.Combine(dir, "summary.json"));
                 var eventsFile = new FileInfo(Path.Combine(dir, "events.jsonl"));
+
+                // mtime pre-filter: check file timestamps before parsing summary.json
+                DateTime fileUpdated = DateTime.MinValue;
+                if (summaryFile.Exists) fileUpdated = Max(fileUpdated, summaryFile.LastWriteTime);
+                if (eventsFile.Exists) fileUpdated = Max(fileUpdated, eventsFile.LastWriteTime);
+                if (fileUpdated < cutoff) return null;
+
                 var summary = Summary(p, summaryFile);
-                DateTime updated = DateTime.MinValue;
-                if (summaryFile.Exists) updated = Max(updated, summaryFile.LastWriteTime);
-                if (eventsFile.Exists) updated = Max(updated, eventsFile.LastWriteTime);
+                DateTime updated = fileUpdated;
                 DateTime? stamp = Json.FromIso(Json.Str(summary, "last_active_at")) ?? Json.FromIso(Json.Str(summary, "updated_at"));
                 if (stamp.HasValue) updated = Max(updated, stamp.Value);
                 if (updated < cutoff) return null;
@@ -160,11 +172,12 @@ namespace AIMeter
                     status = (now - updated).TotalSeconds < 180 ? "busy" : "idle";   // A crashed turn must not stay busy forever.
 
                 string cwd = Json.Str(summary, "cwd");
+                string folderName = SafeUnescape(Path.GetFileName(cwdDir));
                 return new Session
                 {
                     Kind = "Grok · CLI",
                     Title = First(Json.Str(summary, "generated_title"), Json.Str(summary, "session_summary"),
-                        Probe.LastSegment(cwd), Uri.UnescapeDataString(Path.GetFileName(cwdDir)), "Session"),
+                        Probe.LastSegment(cwd), Probe.LastSegment(folderName), "Session"),
                     Status = status,
                     Model = Json.Str(summary, "current_model_id"),
                     Updated = updated,
@@ -191,7 +204,7 @@ namespace AIMeter
                 Put(small, "last_active_at", Json.Str(doc, "last_active_at"));
                 return small;
             };
-            return p == null ? load() : p.Cached("grok:summary:" + fi.FullName, fi, load) as Dictionary<string, object>;
+            return p == null ? load() : p.Cached("grok-summary:" + fi.FullName, fi, load) as Dictionary<string, object>;
         }
 
         /// <summary>The last recognized turn event in the tail of events.jsonl, or null when there is none readable.
@@ -211,7 +224,7 @@ namespace AIMeter
                 }
                 return null;
             };
-            return p == null ? load() : p.Cached("grok:events:" + fi.FullName, fi, load) as string;
+            return p == null ? load() : p.Cached("grok-events:" + fi.FullName, fi, load) as string;
         }
 
         private static void Put(Dictionary<string, object> d, string key, string value)

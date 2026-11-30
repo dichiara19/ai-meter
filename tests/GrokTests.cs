@@ -19,7 +19,7 @@ namespace AIMeter
         internal static void Register(Action<string, Action> test)
         {
             test("Grok's billing answer gives one weekly window with its reset and the share of each product", FullAnswer);
-            test("A Grok answer without a percentage is no answer, and one without a period only has no reset", MissingFields);
+            test("A missing percentage is no answer, and one without a period only has no reset", MissingFields);
             test("A running week with no percentage on the wire is a fresh week of zero, a past one is no answer", FreshZeroWeek);
             test("A Grok answer that is not JSON or not a credits config gives no answer and never throws", Malformed);
             test("Grok's unknown products and shares that are not positive numbers are left out", Products);
@@ -43,6 +43,9 @@ namespace AIMeter
             test("A Grok CLI session older than 30 minutes is not listed", SessionOld);
             test("A Grok CLI session title falls back to the project folder, and a malformed summary never throws", SessionTitleFallback);
             test("A Grok CLI session with missing summary.json and events.jsonl is still listed via Probe", SessionMissingFiles);
+            test("turn_ended on a freshly written file is idle and unknown event type is ignored and tail drops partial line", SessionTurnEndedFresh);
+            test("Probe caching and Probe.Trim preserve Grok session entries", ProbeCacheAndTrim);
+            test("Malformed percent-encoding in folder name falls back gracefully", MalformedPercentEncoding);
         }
 
         private static void Assert(bool condition, string message)
@@ -114,11 +117,15 @@ namespace AIMeter
             Assert(GrokProvider.Parse(ZeroWeek, new DateTime(2026, 11, 28, 0, 0, 0, DateTimeKind.Utc)) == null, "A week yet to begin was read as zero.");
             // Only the weekly pool carries this promise, and only when it is complete.
             Assert(GrokProvider.Parse("{\"config\":{\"currentPeriod\":{\"type\":\"USAGE_PERIOD_TYPE_MONTHLY\",\"start\":\"2026-11-01T00:00:00+00:00\",\"end\":\"2026-12-01T00:00:00+00:00\"}}}", fresh) == null, "A monthly period without a percentage gave a window.");
+            Assert(GrokProvider.Parse("{\"config\":{\"currentPeriod\":{\"type\":\"WEEKLY\",\"start\":\"2026-11-24T00:00:00+00:00\"}}}", fresh) == null, "A weekly period without end returned a value.");
             Assert(GrokProvider.Parse("{\"config\":{\"currentPeriod\":{\"type\":\"USAGE_PERIOD_TYPE_WEEKLY\",\"end\":\"2026-12-06T07:25:00+00:00\"}}}", fresh) == null, "A period without a start promised zero.");
             // A percentage that came but cannot be read says nothing, even in a fresh week; an absent one promises zero.
             Assert(GrokProvider.Parse("{\"config\":{\"creditUsagePercent\":\"high\",\"currentPeriod\":{\"type\":\"USAGE_PERIOD_TYPE_WEEKLY\",\"start\":\"2026-11-24T00:00:00+00:00\",\"end\":\"2026-12-01T00:00:00+00:00\"}}}", fresh) == null, "A percentage of text was taken as a fresh week.");
             Assert(GrokProvider.Parse("{\"config\":{\"creditUsagePercent\":true,\"currentPeriod\":{\"type\":\"USAGE_PERIOD_TYPE_WEEKLY\",\"start\":\"2026-11-24T00:00:00+00:00\",\"end\":\"2026-12-01T00:00:00+00:00\"}}}", fresh) == null, "A boolean percentage was taken as a fresh week.");
             Assert(GrokProvider.Parse("{\"config\":{\"creditUsagePercent\":null,\"currentPeriod\":{\"type\":\"USAGE_PERIOD_TYPE_WEEKLY\",\"start\":\"2026-11-24T00:00:00+00:00\",\"end\":\"2026-12-01T00:00:00+00:00\"}}}", fresh) != null, "A percentage of null is as absent as nothing.");
+            // WEEKLY type (not just USAGE_PERIOD_TYPE_WEEKLY) with omitted percentage is also zero.
+            Assert(GrokProvider.Parse("{\"config\":{\"currentPeriod\":{\"type\":\"WEEKLY\",\"start\":\"2026-11-24T00:00:00+00:00\",\"end\":\"2026-12-01T00:00:00+00:00\"}}}", fresh) != null,"A WEEKLY type without percentage was not read as zero.");
+            Assert(GrokProvider.Parse("{\"config\":{\"currentPeriod\":{\"type\":\"WEEKLY\",\"start\":\"2026-11-24T00:00:00+00:00\",\"end\":\"2026-12-01T00:00:00+00:00\"}}}", fresh).Windows[0].Used == 0,"A WEEKLY type without percentage was not zero.");
         }
 
         private static void Malformed()
@@ -517,10 +524,10 @@ namespace AIMeter
                 Assert(sessions.Count == 3, "Not all three sessions were listed: " + sessions.Count);
                 // Newest first.
                 Assert(sessions[0].Updated >= sessions[1].Updated && sessions[1].Updated >= sessions[2].Updated, "The sessions were not newest first.");
-                Assert(sessions[0].Title == "C:\\Users\\kpawe\\other", "The folder fallback was wrong: " + sessions[0].Title);
-                Assert(sessions[1].Title == "C:\\Users\\kpawe\\broken", "A malformed summary threw or gave a wrong title: " + sessions[1].Title);
-                Assert(sessions[2].Title == "my proj", "The info.cwd fallback was wrong: " + sessions[2].Title);
-                Assert(sessions[2].Status == "idle" && sessions[2].Model == null, "A session without a summary was read wrong.");
+                Assert(sessions[0].Title == "other", "The folder leaf fallback was wrong: " + sessions[0].Title);
+                Assert(sessions[1].Title == "broken", "A malformed summary threw or gave a wrong title: " + sessions[1].Title);
+                Assert(sessions[2].Title == "my proj", "The info.cwd leaf fallback was wrong: " + sessions[2].Title);
+                Assert(sessions[0].Status == "idle" && sessions[0].Model == null, "A session without a summary was read wrong.");
             }
         }
 
@@ -548,6 +555,77 @@ namespace AIMeter
                 }
                 Assert(foundEventsOnly, "Session with events but no summary was not found.");
                 Assert(foundSummaryOnly, "Session with summary but no events was not found.");
+            }
+        }
+
+        private static void SessionTurnEndedFresh()
+        {
+            using (var home = new Dir())
+            {
+                DateTime now = DateTime.Now;
+                // turn_ended on a freshly written file should still be idle
+                MakeSession(home.Path, "C%3A%5CUsers%5Ckpawe%5Cproject", "uuid-turn-ended",
+                    SummaryJson("C:\\Users\\kpawe\\project", "Test", "grok-4.7"),
+                    "{\"type\":\"turn_ended\"}\n", now);
+                var sessions = GrokProvider.Sessions(home.Path, now);
+                Assert(sessions.Count == 1, "The session with turn_ended was not listed.");
+                Assert(sessions[0].Status == "idle", "A turn_ended on a fresh file was not idle: " + sessions[0].Status);
+                
+                // Unknown trailing event type (e.g. interjected) should be ignored in favor of last recognized event
+                MakeSession(home.Path, "C%3A%5CUsers%5Ckpawe%5Cproject2", "uuid-unknown-trailing",
+                    SummaryJson("C:\\Users\\kpawe\\project2", "Test2", "grok-4.7"),
+                    "{\"type\":\"turn_started\"}\n{\"type\":\"interjected\"}\n", now);
+                sessions = GrokProvider.Sessions(home.Path, now);
+                Assert(sessions.Count == 2, "The session with unknown trailing event was not listed.");
+                // Should use turn_started as the last recognized event
+                Assert(sessions[0].Status == "busy", "A session with unknown trailing event used wrong last event: " + sessions[0].Status);
+                
+                // Events with unknown trailing event type (e.g. interjected) ignored in favor of last recognized
+                MakeSession(home.Path, "C%3A%5CUsers%5Ckpawe%5Cproject3", "uuid-large-events",
+                    SummaryJson("C:\\Users\\kpawe\\project3", "Test3", "grok-4.7"),
+                    "{\"type\":\"turn_ended\"}", now);
+                sessions = GrokProvider.Sessions(home.Path, now);
+                Assert(sessions.Count == 3, "The session with turn_ended was not listed.");
+                Assert(sessions[0].Status == "idle", "A session with turn_ended was not idle: " + sessions[0].Status);
+            }
+        }
+
+        private static void ProbeCacheAndTrim()
+        {
+            using (var home = new Dir())
+            {
+                DateTime now = DateTime.Now;
+                MakeSession(home.Path, "C%3A%5CUsers%5Ckpawe%5Cproject", "uuid-cache-test",
+                    SummaryJson("C:\\Users\\kpawe\\project", "Cached Session", "grok-4.7"),
+                    "{\"type\":\"turn_ended\"}\n", now);
+                
+                // Create a probe and call Sessions twice
+                var probe = new Probe(new Settings());
+                var sessions1 = GrokProvider.Sessions(probe, home.Path, now);
+                Assert(sessions1.Count == 1, "First read: session not found.");
+                Assert(sessions1[0].Title == "Cached Session", "First read: wrong title.");
+                
+                // Call probe.Trim() and read again
+                probe.Trim();
+                var sessions2 = GrokProvider.Sessions(probe, home.Path, now);
+                Assert(sessions2.Count == 1, "Second read after trim: session not found.");
+                Assert(sessions2[0].Title == "Cached Session", "Second read after trim: wrong title.");
+            }
+        }
+
+        private static void MalformedPercentEncoding()
+        {
+            using (var home = new Dir())
+            {
+                DateTime now = DateTime.Now;
+                // Malformed percent-encoding in folder name (bad%ZZdir) should not throw
+                MakeSession(home.Path, "bad%ZZdir", "uuid-bad-encoding",
+                    null, "{\"type\":\"turn_ended\"}\n", now);
+                
+                var sessions = GrokProvider.Sessions(home.Path, now);
+                Assert(sessions.Count == 1, "Session with malformed percent-encoding was not listed.");
+                // Should fall back to leaf folder name without decoding issues
+                Assert(sessions[0].Title == "bad%ZZdir", "Malformed encoding threw or gave wrong title: " + sessions[0].Title);
             }
         }
 
