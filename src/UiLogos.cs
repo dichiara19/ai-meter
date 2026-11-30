@@ -126,40 +126,17 @@ namespace AIMeter
         /// </summary>
         private static FrameworkElement Monogram(string id, double size, bool dark)
         {
-            if (id == "modal") return ModalMark(size, dark);
             string text = MonogramText(id);
             var b = new Border { Width = size, Height = size, CornerRadius = new CornerRadius(size * 0.24), VerticalAlignment = VerticalAlignment.Center };
             bool hasBrand = new[] { "claude", "openai", "copilot", "antigravity", "grok", "modal" }.Contains(id) || Definitions.Get(id) != null;
             if (hasBrand) b.SetResourceReference(Border.BackgroundProperty, BrandBrush(id));
             else b.Background = Brushes.SlateGray;
+            // Modal's dark-theme brand green (#7FEE9F) is light enough that white letters would wash out.
+            Brush fg = id == "modal" && dark ? new SolidColorBrush(Color.FromRgb(0x08, 0x3D, 0x22)) : Brushes.White;
             b.Child = new TextBlock
             {
-                Text = text, Foreground = Brushes.White, FontWeight = FontWeights.Bold, FontSize = size * (text.Length > 1 ? 0.44 : 0.58),
+                Text = text, Foreground = fg, FontWeight = FontWeights.Bold, FontSize = size * (text.Length > 1 ? 0.44 : 0.58),
                 HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center,
-            };
-            return b;
-        }
-
-        /// <summary>
-        /// Modal's mark drawn as a path: a capital M of two strokes tilted towards each other (two prisms, as Modal's
-        /// brand describes it), white on the brand green. A drawn mark stays readable at the pill's 16 pixels, where
-        /// the "Mo" letters did not.
-        /// </summary>
-        private const string ModalPath = "F1 M4.89 5.57L0 14.002l2.521 4.4h5.05l4.396-7.718l4.512 7.709l4.996.037L24 14.057l-4.857-8.452l-5.073-.015l-2.076 3.598L9.94 5.57Zm.837.729h3.787l1.845 3.252H7.572Zm9.189.021l3.803.012l4.228 7.355l-3.736-.027zm-9.82.346L6.94 9.914l-4.209 7.389l-1.892-3.3Zm9.187.014l4.297 7.343l-1.892 3.282l-4.3-7.344zm-6.713 3.6h3.79l-4.212 7.394H3.361Zm11.64 4.109l3.74.027l-1.893 3.281l-3.74-.027z";
-
-        private static FrameworkElement ModalMark(double size, bool dark)
-        {
-            var b = new Border { Width = size, Height = size, CornerRadius = new CornerRadius(size * 0.24), VerticalAlignment = VerticalAlignment.Center };
-            b.SetResourceReference(Border.BackgroundProperty, BrandBrush("modal"));
-            b.Child = new System.Windows.Shapes.Path
-            {
-                Width = size * 0.82,
-                Height = size * 0.82,
-                Stretch = Stretch.Uniform,
-                Fill = dark ? new SolidColorBrush(Color.FromRgb(0x0F, 0x6C, 0x3F)) : Brushes.White,
-                Data = Geometry.Parse(ModalPath),
-                HorizontalAlignment = HorizontalAlignment.Center,
-                VerticalAlignment = VerticalAlignment.Center,
             };
             return b;
         }

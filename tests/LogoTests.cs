@@ -6,7 +6,6 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
-using System.Windows.Shapes;
 
 namespace AIMeter
 {
@@ -65,7 +64,7 @@ namespace AIMeter
                 var letters = new[] { "claude", "openai", "copilot", "antigravity", "grok", "modal" }.Select(Ui.MonogramText).ToList();
                 Assert(letters.Distinct().Count() == letters.Count, "Two built-in services share a monogram: " + string.Join(", ", letters));
                 var modal = Ui.Logo("modal", 16, true) as Border;
-                Assert(modal != null && modal.Child is Path, "Modal did not fall back to its drawn M mark.");
+                Assert(modal != null && ((TextBlock)modal.Child).Text == "Mo", "Modal did not fall back to its Mo monogram.");
             }
             finally
             {
@@ -86,7 +85,7 @@ namespace AIMeter
             finally { ClearCache(); }
         }
 
-        /// <summary>The logo must be an image with a source or a monogram with real letters or a drawn mark, and cover most of its square once rendered.</summary>
+        /// <summary>The logo must be an image with a source or a monogram with real letters, and cover most of its square once rendered.</summary>
         private static void AssertReadable(string id, bool dark)
         {
             string where = id + (dark ? " (dark)" : " (light)");
@@ -97,8 +96,7 @@ namespace AIMeter
             else
             {
                 var text = monogram == null ? null : monogram.Child as TextBlock;
-                var mark = monogram == null ? null : monogram.Child as Path;
-                Assert((text != null && !string.IsNullOrWhiteSpace(text.Text) && text.Text != "?") || mark != null, "The " + where + " monogram is not readable.");
+                Assert(text != null && !string.IsNullOrWhiteSpace(text.Text) && text.Text != "?", "The " + where + " monogram is not readable.");
             }
 
             // Render with the same palette the taskbar pill uses: a missing brand colour would leave only white letters.
