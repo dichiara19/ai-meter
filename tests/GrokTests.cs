@@ -20,6 +20,7 @@ namespace AIMeter
         {
             test("Grok's billing answer gives one weekly window with its reset and the share of each product", FullAnswer);
             test("A Grok answer without a percentage is no answer, and one without a period only has no reset", MissingFields);
+            test("A running week with no percentage on the wire is a fresh week of zero, a past one is no answer", FreshZeroWeek);
             test("A Grok answer that is not JSON or not a credits config gives no answer and never throws", Malformed);
             test("Grok's unknown products and shares that are not positive numbers are left out", Products);
             test("Only a sign-in of an xAI issuer is used, the legacy one too", Issuers);
@@ -81,6 +82,36 @@ namespace AIMeter
             Assert(u.Windows[0].ResetsAt == null && u.Windows[0].StartedAt == null, "A missing period gave dates.");
             var bad = GrokProvider.Parse("{\"config\":{\"creditUsagePercent\":12,\"currentPeriod\":{\"start\":\"soon\",\"end\":7}}}");
             Assert(bad != null && bad.Windows[0].ResetsAt == null && bad.Windows[0].StartedAt == null, "A period that is not a date gave dates.");
+        }
+
+        // The live answer of a unified-billing account with none of the week used yet (2026-11-30): proto3 sends no field
+        // for a percentage of 0, so the percentage is simply absent while the week itself is complete.
+        private const string ZeroWeek = "{\"config\":{\"currentPeriod\":{\"type\":\"USAGE_PERIOD_TYPE_WEEKLY\",\"start\":\"2026-11-22T07:25:00.723+00:00\",\"end\":\"2026-11-29T07:25:00.723+00:00\"},"
+            + "\"isUnifiedBillingUser\":true,\"prepaidBalance\":{\"val\":0},\"topUpMethod\":\"TOP_UP_METHOD_SAVED_PAYMENT_METHOD\"}}";
+
+        private static void FreshZeroWeek()
+        {
+            var u = GrokProvider.Parse(ZeroWeek, Now);
+            Assert(u != null, "The answer of a fresh week was not read as an answer.");
+            Assert(u.Windows.Count == 1 && u.Windows[0].Used == 0, "A fresh week was not zero used.");
+            Assert(u.Windows[0].Short == UsageWindow.ShortWeek && u.Windows[0].Label == "Weekly credits", "The fresh week was not the weekly window.");
+            Assert(u.Windows[0].StartedAt.HasValue && u.Windows[0].StartedAt.Value.ToUniversalTime() == new DateTime(2026, 11, 22, 7, 25, 0, 723, DateTimeKind.Utc), "The fresh week's start was not read.");
+            Assert(u.Windows[0].ResetsAt.HasValue && u.Windows[0].ResetsAt.Value.ToUniversalTime() == new DateTime(2026, 11, 29, 7, 25, 0, 723, DateTimeKind.Utc), "The fresh week's reset was not read.");
+            Assert(u.Breakdown.Count == 0, "A week without products gave shares.");
+            // The rollover instant belongs to the new week, its last instant to the old one.
+            Assert(GrokProvider.Parse(ZeroWeek, new DateTime(2026, 11, 22, 7, 25, 0, 723, DateTimeKind.Utc)) != null, "The week's first instant was refused.");
+            Assert(GrokProvider.Parse(ZeroWeek, new DateTime(2026, 11, 29, 7, 25, 0, 722, DateTimeKind.Utc)) != null, "The week's last instant was refused.");
+            // A week that ran out or has not begun says nothing about its percentage: after the limit is reached the
+            // answer looks the same, so no zero is invented for it (CodexBar's #3157 lesson).
+            Assert(GrokProvider.Parse(ZeroWeek, new DateTime(2026, 11, 29, 7, 25, 0, 723, DateTimeKind.Utc)) == null, "A week that ran out was read as zero.");
+            Assert(GrokProvider.Parse(ZeroWeek, new DateTime(2026, 11, 20, 0, 0, 0, DateTimeKind.Utc)) == null, "A week yet to begin was read as zero.");
+            // Only the weekly pool carries this promise, and only when it is complete.
+            Assert(GrokProvider.Parse("{\"config\":{\"currentPeriod\":{\"type\":\"USAGE_PERIOD_TYPE_MONTHLY\",\"start\":\"2026-11-01T00:00:00+00:00\",\"end\":\"2026-12-01T00:00:00+00:00\"}}}", Now) == null, "A monthly period without a percentage gave a window.");
+            Assert(GrokProvider.Parse("{\"config\":{\"currentPeriod\":{\"type\":\"USAGE_PERIOD_TYPE_WEEKLY\",\"end\":\"2026-11-29T07:25:00+00:00\"}}}", Now) == null, "A period without a start promised zero.");
+            // A percentage that came but cannot be read says nothing, even in a fresh week; an absent one promises zero.
+            Assert(GrokProvider.Parse("{\"config\":{\"creditUsagePercent\":\"high\",\"currentPeriod\":{\"type\":\"USAGE_PERIOD_TYPE_WEEKLY\",\"start\":\"2026-11-24T00:00:00+00:00\",\"end\":\"2026-12-01T00:00:00+00:00\"}}}", Now) == null, "A percentage of text was taken as a fresh week.");
+            Assert(GrokProvider.Parse("{\"config\":{\"creditUsagePercent\":true,\"currentPeriod\":{\"type\":\"USAGE_PERIOD_TYPE_WEEKLY\",\"start\":\"2026-11-24T00:00:00+00:00\",\"end\":\"2026-12-01T00:00:00+00:00\"}}}", Now) == null, "A boolean percentage was taken as a fresh week.");
+            Assert(GrokProvider.Parse("{\"config\":{\"creditUsagePercent\":null,\"currentPeriod\":{\"type\":\"USAGE_PERIOD_TYPE_WEEKLY\",\"start\":\"2026-11-24T00:00:00+00:00\",\"end\":\"2026-12-01T00:00:00+00:00\"}}}", Now) != null, "A percentage of null is as absent as nothing.");
         }
 
         private static void Malformed()

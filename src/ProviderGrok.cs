@@ -214,15 +214,24 @@ namespace AIMeter
         /// <summary>
         /// The credits answer: config.creditUsagePercent is the percentage of the weekly pool used, config.currentPeriod
         /// the week (start and end as ISO 8601 with an offset) and config.productUsage the share of that same pool each
-        /// Grok product has used. Without a percentage that is a finite number there is no credits answer, and no number
-        /// is made up; a missing or unreadable period only leaves the reset out.
+        /// Grok product has used. The service speaks proto3 and sends no field at all for a percentage of 0, so an answer
+        /// without a percentage but with a weekly period that has started and not ended yet is a fresh week: none of its
+        /// pool is used, and it shows as 0 until its reset. A percentage that was sent but is not a number is no answer,
+        /// and without a percentage or a running week there is no answer and no number is made up; a missing or unreadable
+        /// period only leaves the reset out.
         /// </summary>
-        internal static Usage Parse(string json)
+        internal static Usage Parse(string json) { return Parse(json, DateTime.UtcNow); }
+
+        internal static Usage Parse(string json, DateTime nowUtc)
         {
             var config = Json.Obj(Json.Parse(json), "config");
-            double? used = Number(config, "creditUsagePercent");
-            if (!used.HasValue || double.IsNaN(used.Value) || double.IsInfinity(used.Value)) return null;
             var period = Json.Obj(config, "currentPeriod");
+            double? used = Number(config, "creditUsagePercent");
+            if (!used.HasValue || double.IsNaN(used.Value) || double.IsInfinity(used.Value))
+            {
+                if (Sent(config, "creditUsagePercent") || !FreshWeek(period, nowUtc)) return null;
+                used = 0;
+            }
             var u = new Usage { Source = "live", At = DateTime.Now };
             u.Windows.Add(new UsageWindow
             {
@@ -248,6 +257,27 @@ namespace AIMeter
             object v;
             if (d == null || !d.TryGetValue(key, out v) || v is bool) return null;
             return Json.Num(d, key);
+        }
+
+        /// <summary>Whether the key is in the answer at all: proto3 omits a zero value, so what is absent says zero, while a value that came wrong says nothing.</summary>
+        private static bool Sent(Dictionary<string, object> d, string key)
+        {
+            object v;
+            return d != null && d.TryGetValue(key, out v) && v != null;
+        }
+
+        /// <summary>
+        /// Whether the period is the current weekly pool: of the weekly type and between its start and its end, both of
+        /// which must be readable instants. A week that ran out or has not begun carries no promise about its percentage.
+        /// </summary>
+        private static bool FreshWeek(Dictionary<string, object> period, DateTime nowUtc)
+        {
+            if (period == null) return false;
+            string type = Json.Str(period, "type");
+            if (type == null || !type.EndsWith("WEEKLY", StringComparison.Ordinal)) return false;
+            DateTime start, end;
+            return Utc(Json.Str(period, "start"), out start) && Utc(Json.Str(period, "end"), out end)
+                && start <= nowUtc && nowUtc < end;
         }
 
         /// <summary>The names of the products, which share the one weekly pool.</summary>
