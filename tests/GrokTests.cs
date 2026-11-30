@@ -37,6 +37,11 @@ namespace AIMeter
             test("A boolean is no percentage, in the credits or in a product", Booleans);
             test("An expires_at that cannot be read falls back to create_time", BadExpiry);
             test("A Grok 429 or a network failure leaves the sign-in prompt as it was", Transient);
+            test("A Grok CLI session with a turn in flight is busy and shows title, model and kind", SessionBusy);
+            test("A Grok CLI session whose last turn ended is idle", SessionIdle);
+            test("A Grok CLI turn that never ended degrades to idle once the session goes quiet", SessionStale);
+            test("A Grok CLI session older than 30 minutes is not listed", SessionOld);
+            test("A Grok CLI session title falls back to the project folder, and a malformed summary never throws", SessionTitleFallback);
         }
 
         private static void Assert(bool condition, string message)
@@ -397,6 +402,124 @@ namespace AIMeter
                 Write(dir, Entry("https://auth.x.ai::17171717-cccc", "2999-01-01T00:00:00Z"));
                 asked.Refresh();
                 Assert(asked.NeedsLogin && asked.Live == null, "A network failure cleared the sign-in prompt.");
+            }
+        }
+
+        // ================================================================ CLI sessions
+
+        private static string Q(string s)
+        {
+            return s == null ? "null" : "\"" + s.Replace("\\", "\\\\").Replace("\"", "\\\"") + "\"";
+        }
+
+        private static string SummaryJson(string cwd, string title, string model)
+        {
+            return "{\"info\":{\"cwd\":" + Q(cwd) + "},\"generated_title\":" + Q(title) + ",\"session_summary\":null,\"current_model_id\":" + Q(model) + "}";
+        }
+
+        /// <summary>One fake session folder <home>/sessions/<cwdFolder>/<uuid> with the given files, written at writeTime.</summary>
+        private static string MakeSession(string home, string cwdFolder, string uuid, string summary, string events, DateTime writeTime)
+        {
+            string dir = Path.Combine(Path.Combine(Path.Combine(home, "sessions"), cwdFolder), uuid);
+            Directory.CreateDirectory(dir);
+            if (summary != null)
+            {
+                string f = Path.Combine(dir, "summary.json");
+                File.WriteAllText(f, summary);
+                File.SetLastWriteTime(f, writeTime);
+            }
+            if (events != null)
+            {
+                string f = Path.Combine(dir, "events.jsonl");
+                File.WriteAllText(f, events);
+                File.SetLastWriteTime(f, writeTime);
+            }
+            return dir;
+        }
+
+        private static void SessionBusy()
+        {
+            using (var home = new Dir())
+            {
+                DateTime now = DateTime.Now;
+                MakeSession(home.Path, "C%3A%5CUsers%5Ckpawe%5Cproject", "uuid-busy",
+                    SummaryJson("C:\\Users\\kpawe\\project", "Fix the parser", "grok-4.7"),
+                    "{\"type\":\"turn_started\"}\n{\"type\":\"phase_changed\"}\n{\"type\":\"tool_started\"}\n", now);
+                var sessions = GrokProvider.Sessions(home.Path, now);
+                Assert(sessions.Count == 1, "The active session was not listed.");
+                var s = sessions[0];
+                Assert(s.Status == "busy", "A turn in flight was not busy: " + s.Status);
+                Assert(s.Title == "Fix the parser", "The generated title was not used: " + s.Title);
+                Assert(s.Model == "grok-4.7", "The model was not read: " + s.Model);
+                Assert(s.Kind == "Grok · CLI", "The kind was wrong: " + s.Kind);
+                Assert((now - s.Updated).TotalSeconds < 5, "The updated time was not the file's: " + s.Updated);
+            }
+        }
+
+        private static void SessionIdle()
+        {
+            using (var home = new Dir())
+            {
+                DateTime now = DateTime.Now;
+                MakeSession(home.Path, "C%3A%5CUsers%5Ckpawe%5Cproject", "uuid-idle",
+                    SummaryJson("C:\\Users\\kpawe\\project", "Fix the parser", "grok-4.7"),
+                    "{\"type\":\"turn_started\"}\n{\"type\":\"tool_completed\"}\n{\"type\":\"turn_ended\"}\n", now.AddMinutes(-5));
+                var sessions = GrokProvider.Sessions(home.Path, now);
+                Assert(sessions.Count == 1, "The recent finished session was not listed.");
+                Assert(sessions[0].Status == "idle", "A finished turn was not idle: " + sessions[0].Status);
+            }
+        }
+
+        private static void SessionStale()
+        {
+            using (var home = new Dir())
+            {
+                DateTime now = DateTime.Now;
+                // The last event is not turn_ended, but the session has been quiet for over 3 minutes: not busy any more.
+                MakeSession(home.Path, "C%3A%5CUsers%5Ckpawe%5Cproject", "uuid-stale",
+                    SummaryJson("C:\\Users\\kpawe\\project", null, null),
+                    "{\"type\":\"turn_started\"}\n{\"type\":\"tool_started\"}\n", now.AddMinutes(-5));
+                var sessions = GrokProvider.Sessions(home.Path, now);
+                Assert(sessions.Count == 1, "The quiet session within 30 minutes was not listed.");
+                Assert(sessions[0].Status == "idle", "A crashed turn stayed busy: " + sessions[0].Status);
+            }
+        }
+
+        private static void SessionOld()
+        {
+            using (var home = new Dir())
+            {
+                DateTime now = DateTime.Now;
+                MakeSession(home.Path, "C%3A%5CUsers%5Ckpawe%5Cproject", "uuid-old",
+                    SummaryJson("C:\\Users\\kpawe\\project", "Old work", null),
+                    "{\"type\":\"turn_ended\"}\n", now.AddMinutes(-31));
+                Assert(GrokProvider.Sessions(home.Path, now).Count == 0, "A session older than 30 minutes was listed.");
+            }
+        }
+
+        private static void SessionTitleFallback()
+        {
+            using (var home = new Dir())
+            {
+                DateTime now = DateTime.Now;
+                // No generated title: the last segment of info.cwd wins.
+                MakeSession(home.Path, "C%3A%5CUsers%5Ckpawe%5Cmy%20proj", "uuid-cwd",
+                    SummaryJson("C:\\Users\\kpawe\\my proj", null, null),
+                    "{\"type\":\"turn_ended\"}\n", now.AddMinutes(-10));
+                // No summary.json at all: the URL-decoded folder name wins.
+                MakeSession(home.Path, "C%3A%5CUsers%5Ckpawe%5Cother", "uuid-nosummary",
+                    null, "{\"type\":\"turn_ended\"}\n", now);
+                // A malformed summary.json never throws and falls back the same way.
+                MakeSession(home.Path, "C%3A%5CUsers%5Ckpawe%5Cbroken", "uuid-bad",
+                    "not json", "{\"type\":\"turn_ended\"}\n", now.AddMinutes(-2));
+                var sessions = GrokProvider.Sessions(home.Path, now);
+                Assert(sessions.Count == 3, "Not all three sessions were listed: " + sessions.Count);
+                // Newest first.
+                Assert(sessions[0].Updated >= sessions[1].Updated && sessions[1].Updated >= sessions[2].Updated, "The sessions were not newest first.");
+                Assert(sessions[0].Title == "C:\\Users\\kpawe\\other", "The folder fallback was wrong: " + sessions[0].Title);
+                Assert(sessions[1].Title == "C:\\Users\\kpawe\\broken", "A malformed summary threw or gave a wrong title: " + sessions[1].Title);
+                Assert(sessions[2].Title == "my proj", "The info.cwd fallback was wrong: " + sessions[2].Title);
+                Assert(sessions[2].Status == "idle" && sessions[2].Model == null, "A session without a summary was read wrong.");
             }
         }
 

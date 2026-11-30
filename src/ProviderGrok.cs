@@ -57,6 +57,8 @@ namespace AIMeter
         public override ProviderState Collect(Probe p)
         {
             var st = new ProviderState { Id = "grok", Name = "Grok" };
+            st.Sessions.AddRange(Sessions(p, GrokHome(), DateTime.Now));
+            st.Running = p.IsRunning("grok.exe") || st.Sessions.Count > 0;
             double interval = p.SavingPower ? 15 : 5;
             if (p.AllowNetwork && (DateTime.Now - fetchedAt).TotalMinutes >= interval && NetworkBackoff.Ready("grok"))
             {
@@ -88,6 +90,141 @@ namespace AIMeter
                 needsLogin = false;
             }
         }
+
+        // ================================================================ CLI sessions
+
+        /// <summary>The turn events of events.jsonl that say where a turn is; the last one decides busy or idle.</summary>
+        private static readonly HashSet<string> TurnEvents = new HashSet<string>
+        {
+            "turn_started", "loop_started", "phase_changed", "first_token", "tool_started",
+            "permission_requested", "permission_resolved", "tool_completed", "turn_ended",
+        };
+
+        /// <summary>
+        /// The Grok CLI's sessions written in the last 30 minutes, newest first: <sessions>/<url-encoded-cwd>/
+        /// <session-uuid>/ each holding a summary.json and an events.jsonl. Read through the probe's file cache,
+        /// so a collection re-reads only what changed.
+        /// </summary>
+        private static List<Session> Sessions(Probe p, string grokHome, DateTime now)
+        {
+            return Scan(p, grokHome, now);
+        }
+
+        /// <summary>The same scan reading the files directly, without a probe: for tests.</summary>
+        internal static List<Session> Sessions(string grokHome, DateTime now)
+        {
+            return Scan(null, grokHome, now);
+        }
+
+        private static List<Session> Scan(Probe p, string grokHome, DateTime now)
+        {
+            var sessions = new List<Session>();
+            string root = Path.Combine(grokHome, "sessions");
+            DateTime cutoff = now.AddMinutes(-30);
+            foreach (string cwdDir in Probe.SafeDirs(root))
+                foreach (string dir in Probe.SafeDirs(cwdDir))
+                {
+                    Session s = ReadSession(p, cwdDir, dir, now, cutoff);
+                    if (s != null) sessions.Add(s);
+                }
+            sessions.Sort((a, b) => b.Updated.CompareTo(a.Updated));
+            return sessions;
+        }
+
+        /// <summary>
+        /// One session folder, or null when it is older than the cutoff. Only summary.json and the tail of
+        /// events.jsonl are touched, never any other file of the CLI's folder; a locked or transient file
+        /// never breaks the scan.
+        /// </summary>
+        private static Session ReadSession(Probe p, string cwdDir, string dir, DateTime now, DateTime cutoff)
+        {
+            try
+            {
+                var summaryFile = new FileInfo(Path.Combine(dir, "summary.json"));
+                var eventsFile = new FileInfo(Path.Combine(dir, "events.jsonl"));
+                var summary = Summary(p, summaryFile);
+                DateTime updated = DateTime.MinValue;
+                if (summaryFile.Exists) updated = Max(updated, summaryFile.LastWriteTime);
+                if (eventsFile.Exists) updated = Max(updated, eventsFile.LastWriteTime);
+                DateTime? stamp = Json.FromIso(Json.Str(summary, "last_active_at")) ?? Json.FromIso(Json.Str(summary, "updated_at"));
+                if (stamp.HasValue) updated = Max(updated, stamp.Value);
+                if (updated < cutoff) return null;
+
+                string lastTurn = LastTurnEvent(p, eventsFile);
+                string status;
+                if (lastTurn == null)
+                    status = (now - updated).TotalSeconds < 90 ? "busy" : "idle";   // No readable events: recency only.
+                else if (lastTurn == "turn_ended")
+                    status = "idle";
+                else
+                    status = (now - updated).TotalSeconds < 180 ? "busy" : "idle";   // A crashed turn must not stay busy forever.
+
+                string cwd = Json.Str(summary, "cwd");
+                return new Session
+                {
+                    Kind = "Grok · CLI",
+                    Title = First(Json.Str(summary, "generated_title"), Json.Str(summary, "session_summary"),
+                        Probe.LastSegment(cwd), Uri.UnescapeDataString(Path.GetFileName(cwdDir)), "Session"),
+                    Status = status,
+                    Model = Json.Str(summary, "current_model_id"),
+                    Updated = updated,
+                };
+            }
+            catch (IOException) { return null; }
+            catch (UnauthorizedAccessException) { return null; }
+        }
+
+        /// <summary>Only the fields of summary.json a session card needs, cached per file change; the rest is never kept.</summary>
+        private static Dictionary<string, object> Summary(Probe p, FileInfo fi)
+        {
+            Func<Dictionary<string, object>> load = delegate
+            {
+                var small = new Dictionary<string, object>(6);
+                var doc = Json.ParseFile(fi.FullName);
+                if (doc == null) return small;
+                Put(small, "cwd", Json.Str(Json.Obj(doc, "info"), "cwd"));
+                Put(small, "generated_title", Json.Str(doc, "generated_title"));
+                Put(small, "session_summary", Json.Str(doc, "session_summary"));
+                Put(small, "current_model_id", Json.Str(doc, "current_model_id"));
+                Put(small, "updated_at", Json.Str(doc, "updated_at"));
+                Put(small, "last_active_at", Json.Str(doc, "last_active_at"));
+                return small;
+            };
+            return p == null ? load() : p.Cached("grok:summary:" + fi.FullName, fi, load) as Dictionary<string, object>;
+        }
+
+        /// <summary>The last recognized turn event in the tail of events.jsonl, or null when there is none readable.
+        /// Only the last 4 KB are read, so large logs stay fast.</summary>
+        private static string LastTurnEvent(Probe p, FileInfo fi)
+        {
+            Func<string> load = delegate
+            {
+                if (!fi.Exists) return null;
+                var lines = Probe.TailText(fi.FullName, 4096).Split('\n');
+                for (int i = lines.Length - 1; i >= 0; i--)
+                {
+                    string line = lines[i].Trim();
+                    if (line.Length == 0) continue;
+                    string type = Json.Str(Json.Parse(line), "type");
+                    if (type != null && TurnEvents.Contains(type)) return type;
+                }
+                return null;
+            };
+            return p == null ? load() : p.Cached("grok:events:" + fi.FullName, fi, load) as string;
+        }
+
+        private static void Put(Dictionary<string, object> d, string key, string value)
+        {
+            if (!string.IsNullOrEmpty(value)) d[key] = value;
+        }
+
+        private static string First(params string[] values)
+        {
+            foreach (string v in values) if (!string.IsNullOrWhiteSpace(v)) return v;
+            return null;
+        }
+
+        private static DateTime Max(DateTime a, DateTime b) { return a >= b ? a : b; }
 
         /// <summary>
         /// The session token of the xAI sign-in in the CLI's auth.json, or null when there is none that can be used. The
