@@ -42,6 +42,7 @@ namespace AIMeter
             test("A Grok CLI turn that never ended degrades to idle once the session goes quiet", SessionStale);
             test("A Grok CLI session older than 30 minutes is not listed", SessionOld);
             test("A Grok CLI session title falls back to the project folder, and a malformed summary never throws", SessionTitleFallback);
+            test("A Grok CLI session with missing summary.json and events.jsonl is still listed via Probe", SessionMissingFiles);
         }
 
         private static void Assert(bool condition, string message)
@@ -520,6 +521,33 @@ namespace AIMeter
                 Assert(sessions[1].Title == "C:\\Users\\kpawe\\broken", "A malformed summary threw or gave a wrong title: " + sessions[1].Title);
                 Assert(sessions[2].Title == "my proj", "The info.cwd fallback was wrong: " + sessions[2].Title);
                 Assert(sessions[2].Status == "idle" && sessions[2].Model == null, "A session without a summary was read wrong.");
+            }
+        }
+
+        private static void SessionMissingFiles()
+        {
+            using (var home = new Dir())
+            {
+                DateTime now = DateTime.Now;
+                // Session with events.jsonl but NO summary.json
+                MakeSession(home.Path, "C%3A%5CUsers%5Ckpawe%5Cproject1", "uuid-events-only",
+                    null, "{\"type\":\"turn_ended\"}\n", now);
+                // Session with summary.json but NO events.jsonl
+                MakeSession(home.Path, "C%3A%5CUsers%5Ckpawe%5Cproject2", "uuid-summary-only",
+                    SummaryJson("C:\\Users\\kpawe\\project2", "Test Session", "grok-4.7"), null, now);
+                // Test with a real Probe to verify the cache doesn't throw on missing files
+                var probe = new Probe(new Settings());
+                var sessions = GrokProvider.Sessions(probe, home.Path, now);
+                Assert(sessions.Count == 2, "Both sessions with missing files were not listed: " + sessions.Count);
+                // Check that both sessions are present
+                bool foundEventsOnly = false, foundSummaryOnly = false;
+                foreach (var s in sessions)
+                {
+                    if (s.Title != null && s.Title.Contains("project1")) foundEventsOnly = true;
+                    if (s.Title != null && s.Title.Contains("Test Session")) foundSummaryOnly = true;
+                }
+                Assert(foundEventsOnly, "Session with events but no summary was not found.");
+                Assert(foundSummaryOnly, "Session with summary but no events was not found.");
             }
         }
 

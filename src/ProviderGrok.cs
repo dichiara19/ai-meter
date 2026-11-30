@@ -105,7 +105,7 @@ namespace AIMeter
         /// <session-uuid>/ each holding a summary.json and an events.jsonl. Read through the probe's file cache,
         /// so a collection re-reads only what changed.
         /// </summary>
-        private static List<Session> Sessions(Probe p, string grokHome, DateTime now)
+        internal static List<Session> Sessions(Probe p, string grokHome, DateTime now)
         {
             return Scan(p, grokHome, now);
         }
@@ -116,7 +116,7 @@ namespace AIMeter
             return Scan(null, grokHome, now);
         }
 
-        private static List<Session> Scan(Probe p, string grokHome, DateTime now)
+        internal static List<Session> Scan(Probe p, string grokHome, DateTime now)
         {
             var sessions = new List<Session>();
             string root = Path.Combine(grokHome, "sessions");
@@ -177,6 +177,7 @@ namespace AIMeter
         /// <summary>Only the fields of summary.json a session card needs, cached per file change; the rest is never kept.</summary>
         private static Dictionary<string, object> Summary(Probe p, FileInfo fi)
         {
+            if (fi == null || !fi.Exists) return new Dictionary<string, object>(0);
             Func<Dictionary<string, object>> load = delegate
             {
                 var small = new Dictionary<string, object>(6);
@@ -197,9 +198,9 @@ namespace AIMeter
         /// Only the last 4 KB are read, so large logs stay fast.</summary>
         private static string LastTurnEvent(Probe p, FileInfo fi)
         {
+            if (fi == null || !fi.Exists) return null;
             Func<string> load = delegate
             {
-                if (!fi.Exists) return null;
                 var lines = Probe.TailText(fi.FullName, 4096).Split('\n');
                 for (int i = lines.Length - 1; i >= 0; i--)
                 {
@@ -411,7 +412,7 @@ namespace AIMeter
         {
             if (period == null) return false;
             string type = Json.Str(period, "type");
-            if (type == null || !type.EndsWith("WEEKLY", StringComparison.Ordinal)) return false;
+            if (type == null || (type != "USAGE_PERIOD_TYPE_WEEKLY" && type != "WEEKLY")) return false;
             DateTime start, end;
             return Utc(Json.Str(period, "start"), out start) && Utc(Json.Str(period, "end"), out end)
                 && start <= nowUtc && nowUtc < end;
