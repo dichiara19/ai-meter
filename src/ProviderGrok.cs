@@ -121,8 +121,9 @@ namespace AIMeter
         /// The session folders to look at, kept between collections. The CLI never deletes a session, so checking
         /// every folder on every collection grows with the whole history (about 60 ms for 500 sessions, measured,
         /// against some 28 ms for a whole collection). A collection looks only at the sessions found recent last
-        /// time and at the project folders whose last write changed, which is what creating a session folder does;
-        /// the times come with the listing of sessions\, so nothing is opened for the rest. Resuming an old session
+        /// time and at the project folders whose last write changed, which is what creating a session folder does.
+        /// That time is asked of each project folder itself: the copy in the listing of sessions\ can lag a change
+        /// by a read. There are far fewer projects than sessions, and nothing else is opened. Resuming an old session
         /// only appends to its events.jsonl and changes no folder, so a full scan every few minutes finds it.
         /// </summary>
         internal sealed class SessionScan
@@ -148,13 +149,13 @@ namespace AIMeter
                 }
                 var folders = new HashSet<string>(recent, StringComparer.OrdinalIgnoreCase);
                 var listed = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                foreach (var project in Projects(Path.Combine(grokHome, "sessions")))
+                foreach (string project in Probe.SafeDirs(Path.Combine(grokHome, "sessions")))
                 {
-                    listed.Add(project.FullName);
-                    DateTime seen;
-                    if (projects.TryGetValue(project.FullName, out seen) && seen == project.LastWriteTimeUtc) continue;
-                    projects[project.FullName] = project.LastWriteTimeUtc;
-                    folders.UnionWith(Probe.SafeDirs(project.FullName));
+                    listed.Add(project);
+                    DateTime written = LastWrite(project), seen;
+                    if (projects.TryGetValue(project, out seen) && seen == written) continue;
+                    projects[project] = written;
+                    folders.UnionWith(Probe.SafeDirs(project));
                 }
                 foreach (var gone in projects.Keys.Where(k => !listed.Contains(k)).ToList()) projects.Remove(gone);
 
@@ -173,12 +174,12 @@ namespace AIMeter
                 return sessions;
             }
 
-            /// <summary>The project folders under sessions\ with their last write, read with the listing; none when it cannot be read.</summary>
-            private static DirectoryInfo[] Projects(string root)
+            /// <summary>A folder's last write; DateTime.MinValue when it cannot be read, so that it is read again next time.</summary>
+            private static DateTime LastWrite(string folder)
             {
-                try { return Directory.Exists(root) ? new DirectoryInfo(root).GetDirectories() : new DirectoryInfo[0]; }
-                catch (IOException) { return new DirectoryInfo[0]; }
-                catch (UnauthorizedAccessException) { return new DirectoryInfo[0]; }
+                try { return Directory.GetLastWriteTimeUtc(folder); }
+                catch (IOException) { return DateTime.MinValue; }
+                catch (UnauthorizedAccessException) { return DateTime.MinValue; }
             }
         }
 
