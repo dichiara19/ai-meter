@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
+using System.Linq;
 using System.Net;
 using System.Text;
 
@@ -23,6 +24,7 @@ namespace AIMeter
         private Usage live;
         private bool needsLogin;
         private DateTime fetchedAt = DateTime.MinValue;
+        private readonly SessionScan sessions = new SessionScan();
 
         public GrokProvider() : this(DefaultEndpoint) { }
 
@@ -57,7 +59,7 @@ namespace AIMeter
         public override ProviderState Collect(Probe p)
         {
             var st = new ProviderState { Id = "grok", Name = "Grok" };
-            st.Sessions.AddRange(Sessions(p, GrokHome(), DateTime.Now));
+            st.Sessions.AddRange(sessions.Read(p, GrokHome(), DateTime.Now));
             st.Running = p.IsRunning("grok.exe") || st.Sessions.Count > 0;
             double interval = p.SavingPower ? 15 : 5;
             if (p.AllowNetwork && (DateTime.Now - fetchedAt).TotalMinutes >= interval && NetworkBackoff.Ready("grok"))
@@ -101,34 +103,83 @@ namespace AIMeter
         };
 
         /// <summary>
-        /// The Grok CLI's sessions written in the last 30 minutes, newest first: <sessions>/<url-encoded-cwd>/
-        /// <session-uuid>/ each holding a summary.json and an events.jsonl. Read through the probe's file cache,
-        /// so a collection re-reads only what changed.
+        /// The Grok CLI's sessions written in the last 30 minutes, newest first, from a scan of every session folder:
+        /// <sessions>/<url-encoded-cwd>/<session-uuid>/ each holding a summary.json and an events.jsonl.
         /// </summary>
         internal static List<Session> Sessions(Probe p, string grokHome, DateTime now)
         {
-            return Scan(p, grokHome, now);
+            return new SessionScan().Read(p, grokHome, now);
         }
 
         /// <summary>The same scan reading the files directly, without a probe: for tests.</summary>
         internal static List<Session> Sessions(string grokHome, DateTime now)
         {
-            return Scan(null, grokHome, now);
+            return Sessions(null, grokHome, now);
         }
 
-        internal static List<Session> Scan(Probe p, string grokHome, DateTime now)
+        /// <summary>
+        /// The session folders to look at, kept between collections. The CLI never deletes a session, so checking
+        /// every folder on every collection grows with the whole history (about 60 ms for 500 sessions, measured,
+        /// against some 28 ms for a whole collection). A collection looks only at the sessions found recent last
+        /// time and at the project folders whose last write changed, which is what creating a session folder does;
+        /// the times come with the listing of sessions\, so nothing is opened for the rest. Resuming an old session
+        /// only appends to its events.jsonl and changes no folder, so a full scan every few minutes finds it.
+        /// </summary>
+        internal sealed class SessionScan
         {
-            var sessions = new List<Session>();
-            string root = Path.Combine(grokHome, "sessions");
-            DateTime cutoff = now.AddMinutes(-30);
-            foreach (string cwdDir in Probe.SafeDirs(root))
-                foreach (string dir in Probe.SafeDirs(cwdDir))
+            internal static readonly TimeSpan FullScanEvery = TimeSpan.FromMinutes(5);
+
+            private string home;
+            private DateTime fullScanAt = DateTime.MinValue;
+            private readonly Dictionary<string, DateTime> projects = new Dictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
+            private readonly HashSet<string> recent = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            /// <summary>How many session folders the last read looked at: for tests.</summary>
+            internal int FoldersRead { get; private set; }
+
+            public List<Session> Read(Probe p, string grokHome, DateTime now)
+            {
+                if (grokHome != home || now - fullScanAt >= FullScanEvery || now < fullScanAt)
                 {
-                    Session s = ReadSession(p, cwdDir, dir, now, cutoff);
-                    if (s != null) sessions.Add(s);
+                    home = grokHome;
+                    fullScanAt = now;
+                    projects.Clear();
+                    recent.Clear();
                 }
-            sessions.Sort((a, b) => b.Updated.CompareTo(a.Updated));
-            return sessions;
+                var folders = new HashSet<string>(recent, StringComparer.OrdinalIgnoreCase);
+                var listed = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var project in Projects(Path.Combine(grokHome, "sessions")))
+                {
+                    listed.Add(project.FullName);
+                    DateTime seen;
+                    if (projects.TryGetValue(project.FullName, out seen) && seen == project.LastWriteTimeUtc) continue;
+                    projects[project.FullName] = project.LastWriteTimeUtc;
+                    folders.UnionWith(Probe.SafeDirs(project.FullName));
+                }
+                foreach (var gone in projects.Keys.Where(k => !listed.Contains(k)).ToList()) projects.Remove(gone);
+
+                FoldersRead = folders.Count;
+                recent.Clear();
+                var sessions = new List<Session>();
+                DateTime cutoff = now.AddMinutes(-30);
+                foreach (string dir in folders)
+                {
+                    Session s = ReadSession(p, Path.GetDirectoryName(dir), dir, now, cutoff);
+                    if (s == null) continue;
+                    recent.Add(dir);
+                    sessions.Add(s);
+                }
+                sessions.Sort((a, b) => b.Updated.CompareTo(a.Updated));
+                return sessions;
+            }
+
+            /// <summary>The project folders under sessions\ with their last write, read with the listing; none when it cannot be read.</summary>
+            private static DirectoryInfo[] Projects(string root)
+            {
+                try { return Directory.Exists(root) ? new DirectoryInfo(root).GetDirectories() : new DirectoryInfo[0]; }
+                catch (IOException) { return new DirectoryInfo[0]; }
+                catch (UnauthorizedAccessException) { return new DirectoryInfo[0]; }
+            }
         }
 
         /// <summary>Safely URL-decodes a string, falling back to the original if decoding fails.</summary>

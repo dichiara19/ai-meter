@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
+using System.Linq;
 using System.Net;
 using System.Net.Sockets;
 using System.Text;
@@ -46,6 +47,7 @@ namespace AIMeter
             test("turn_ended on a freshly written file is idle and unknown event type is ignored and tail drops partial line", SessionTurnEndedFresh);
             test("Probe caching and Probe.Trim preserve Grok session entries", ProbeCacheAndTrim);
             test("Malformed percent-encoding in folder name falls back gracefully", MalformedPercentEncoding);
+            test("A collection reads only the recent Grok sessions and the projects that changed, and a full scan finds a resumed one", SessionScanGrowsWithActivity);
         }
 
         private static void Assert(bool condition, string message)
@@ -610,6 +612,35 @@ namespace AIMeter
                 var sessions2 = GrokProvider.Sessions(probe, home.Path, now);
                 Assert(sessions2.Count == 1, "Second read after trim: session not found.");
                 Assert(sessions2[0].Title == "Cached Session", "Second read after trim: wrong title.");
+            }
+        }
+
+        private static void SessionScanGrowsWithActivity()
+        {
+            using (var home = new Dir())
+            {
+                DateTime now = DateTime.Now;
+                const string ended = "{\"type\":\"turn_ended\"}\n";
+                // A long history: 40 old sessions in two projects, and one recent.
+                for (int i = 0; i < 40; i++)
+                    MakeSession(home.Path, "project" + (i % 2), "old" + i, SummaryJson("project", "Old " + i, null), ended, now.AddDays(-3));
+                MakeSession(home.Path, "project0", "recent", SummaryJson("project", "Recent", null), ended, now);
+                var scan = new GrokProvider.SessionScan();
+                Assert(scan.Read(null, home.Path, now).Count == 1 && scan.FoldersRead == 41, "The first read did not scan every session folder.");
+
+                // Nothing changed: only the session known to be recent is looked at.
+                Assert(scan.Read(null, home.Path, now).Count == 1 && scan.FoldersRead == 1, "A collection with nothing new read the whole history: " + scan.FoldersRead);
+
+                // A new session folder changes its project's last write: only that project is read again.
+                MakeSession(home.Path, "project1", "new", SummaryJson("project", "New", null), "{\"type\":\"turn_started\"}\n", now);
+                var listed = scan.Read(null, home.Path, now);
+                Assert(listed.Count == 2 && listed.Any(s => s.Title == "New") && scan.FoldersRead == 22, "A new session was missed, or unchanged projects were read: " + scan.FoldersRead);
+
+                // Resuming an old session appends to its events and changes no folder: the next full scan finds it.
+                File.SetLastWriteTime(Path.Combine(home.Path, @"sessions\project0\old0\events.jsonl"), now);
+                Assert(scan.Read(null, home.Path, now).Count == 2, "A resumed session was found without a full scan, so the test proves nothing.");
+                var later = now + GrokProvider.SessionScan.FullScanEvery;
+                Assert(scan.Read(null, home.Path, later).Any(s => s.Title == "Old 0") && scan.FoldersRead == 42, "The full scan did not find the resumed session.");
             }
         }
 
