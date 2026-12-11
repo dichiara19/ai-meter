@@ -21,6 +21,7 @@ namespace AIMeter
             test("A command whose child holds its output open is ended at the same deadline", HeldOutput);
             test("An MCP refresh waits for a service read in the background, and a second caller joins it", RefreshWaitsForRead);
             test("A service still reading at an MCP refresh's deadline does not discard the others' new readings", RefreshPartlyPending);
+            test("A refresh asked for while Modal's CLI is running joins that read and does not run the CLI again", RefreshJoinsRunningRead);
         }
 
         private static void Assert(bool condition, string message) { if (!condition) throw new Exception(message); }
@@ -209,6 +210,40 @@ namespace AIMeter
             var result = gate.Request(new[] { "fixture-slow", "fixture-fast" }, false, old, TimeSpan.FromMilliseconds(300));
             Assert(!result.TimedOut && result.Snapshot.Providers.Single(p => p.Id == "fixture-fast").Notice == "new", "The fast service's new reading was discarded.");
             Assert(result.Pending.SetEquals(new[] { "fixture-slow" }), "Pending lists " + string.Join(",", result.Pending) + ", not only the slow service.");
+        }
+
+        private static void RefreshJoinsRunningRead()
+        {
+            string folder = Path.Combine(Path.GetTempPath(), "AIMeter-modal-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(folder);
+            string cli = Path.Combine(folder, "modal.cmd"), calls = Path.Combine(folder, "calls.txt");
+            // A stand-in CLI that notes each run, takes about two seconds and answers with a month's cost.
+            File.WriteAllText(cli, "@echo run>>\"%~dp0calls.txt\"\r\n@ping -n 3 127.0.0.1 >nul\r\n@echo {\"metered_cost\":\"1.5\"}\r\n");
+            string savedToken = Environment.GetEnvironmentVariable("MODAL_TOKEN_ID");
+            bool savedEnabled = Settings.Current.ModalEnabled;
+            var finished = new AutoResetEvent(false);
+            var modal = new ModalProvider { LocateCli = () => cli };
+            try
+            {
+                Environment.SetEnvironmentVariable("MODAL_TOKEN_ID", "fixture");
+                Settings.Current.ModalEnabled = true;
+                NetworkBackoff.Clear();
+                var collector = new Collector(Settings.Current, new List<Provider> { modal }, () => finished.Set());
+                Assert(Card(collector.Collect(true, false), "modal").Refreshing, "The periodic read did not start.");
+                modal.InvalidateNetwork();   // A refresh asked for while the periodic read runs.
+                Assert(Card(collector.Collect(true, false), "modal").Refreshing, "The refresh did not wait for the running read.");
+                Assert(finished.WaitOne(15000), "The read did not end.");
+                var card = Card(collector.Collect(true, false), "modal");
+                Assert(!card.Refreshing && card.Usage != null, "The refresh started a second read after the first ended.");
+                Assert(File.ReadAllLines(calls).Length == 1, "The CLI ran " + File.ReadAllLines(calls).Length + " times for one refresh.");
+            }
+            finally
+            {
+                finished.WaitOne(15000);   // A second read, if one started, ends before its folder goes.
+                Environment.SetEnvironmentVariable("MODAL_TOKEN_ID", savedToken);
+                Settings.Current.ModalEnabled = savedEnabled;
+                try { Directory.Delete(folder, true); } catch (IOException) { }
+            }
         }
 
         /// <summary>A provider whose card is read at once.</summary>

@@ -296,8 +296,23 @@ namespace AIMeter
             {
                 if (scope == Scope.Local || snap == null)
                 {
+                    bool cold = snap == null;
+                    DateTime started = DateTime.UtcNow;
                     double age = snap == null ? double.MaxValue : (DateTime.Now - snap.Taken).TotalSeconds;
                     if (refresh || age > maxAge) outcome = gate.Request(new string[0], false, snap, timeout);
+                    // On a cold start the first snapshot names the services: in the time left, wait for those asked for
+                    // that are still reading in the background.
+                    if (cold && scope == Scope.Usage && outcome != null && outcome.Snapshot != null && !outcome.TimedOut && !outcome.Paused)
+                    {
+                        var reading = pick(outcome.Snapshot).Where(p => p.Refreshing).Select(p => p.Id).ToList();
+                        var left = timeout - (DateTime.UtcNow - started);
+                        if (reading.Count > 0 && left > TimeSpan.Zero)
+                        {
+                            var joined = gate.Request(reading, false, outcome.Snapshot, left);
+                            joined.RequestedAt = outcome.RequestedAt;   // The other services count from the first collection.
+                            outcome = joined;
+                        }
+                    }
                 }
                 else
                 {

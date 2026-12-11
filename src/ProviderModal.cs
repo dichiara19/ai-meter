@@ -28,6 +28,7 @@ namespace AIMeter
 
         // The CLI starts Python and can take up to 30 seconds, so it runs in the background.
         private readonly BackgroundRead<Reading> reading = new BackgroundRead<Reading>("modal");
+        internal Func<string> LocateCli = CliPath;   // Replaced by tests with a stand-in CLI.
         private DateTime fetchedAt = DateTime.MinValue;
 
         public override string Id { get { return "modal"; } }
@@ -69,13 +70,16 @@ namespace AIMeter
             if (p.AllowNetwork && (DateTime.Now - fetchedAt).TotalMinutes >= interval && NetworkBackoff.Ready("modal"))
             {
                 double? allowance = Allowance();
+                string exe = LocateCli();
                 // The last reading is taken once the read owns the slot, so a read that ended just before is not lost.
                 Func<Reading> read = () =>
                 {
                     var previous = reading.Latest;
-                    return Read(previous == null ? null : previous.Live, allowance);
+                    return Read(exe, previous == null ? null : previous.Live, allowance);
                 };
-                if (reading.Start(p, read)) fetchedAt = DateTime.Now;
+                // A read already running, such as the periodic one when a refresh is asked for, is the read asked for:
+                // its answer arrives after the request, and starting another would run the CLI twice.
+                if (reading.Busy || reading.Start(p, read)) fetchedAt = DateTime.Now;
             }
             st.Refreshing = reading.Busy;
             var r = reading.Latest;
@@ -96,10 +100,9 @@ namespace AIMeter
         /// start or does not finish, and an error (an expired sign-in, no network) is printed instead of the JSON:
         /// either way the last reading is kept, aged into a cached one, and the card says the CLI did not answer.
         /// </summary>
-        internal static Reading Read(Usage last, double? allowanceUsd)
+        internal static Reading Read(string exe, Usage last, double? allowanceUsd)
         {
             var r = new Reading { Live = last };
-            string exe = CliPath();
             r.CliMissing = exe == null;
             r.NotSignedIn = !r.CliMissing && !SignedIn();
             if (r.CliMissing || r.NotSignedIn) return r;
