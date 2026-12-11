@@ -392,7 +392,7 @@ namespace AIMeter
             string skipped;
             if (outcome.Skipped.TryGetValue(p.Id, out skipped)) return skipped;
             if (outcome.Paused) return "paused";
-            if (outcome.TimedOut) return "timed_out";
+            if (outcome.TimedOut || outcome.Pending.Contains(p.Id)) return "timed_out";
             DateTime since;
             if (!outcome.AskedAt.TryGetValue(p.Id, out since)) since = outcome.RequestedAt;
             var at = ReadAt(p, scope);
