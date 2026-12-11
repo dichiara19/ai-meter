@@ -17,10 +17,18 @@ namespace AIMeter
     /// </summary>
     internal sealed class ModalProvider : Provider
     {
-        private Usage live;
-        private bool cliMissing;
-        private bool notSignedIn;
-        private bool failed;     // The last run of the CLI gave no answer: it could not start, timed out or printed an error.
+        /// <summary>What one run of the CLI found, built off the collection thread and published whole.</summary>
+        internal sealed class Reading
+        {
+            public Usage Live;          // The last good reading, kept across runs that gave none.
+            public bool CliMissing;
+            public bool NotSignedIn;
+            public bool Failed;         // This run gave no answer: the CLI could not start, timed out or printed an error.
+        }
+
+        // The CLI starts Python and can take up to 30 seconds, so it runs in the background.
+        private readonly BackgroundRead<Reading> reading = new BackgroundRead<Reading>("modal");
+        internal Func<string> LocateCli = CliPath;   // Replaced by tests with a stand-in CLI.
         private DateTime fetchedAt = DateTime.MinValue;
 
         public override string Id { get { return "modal"; } }
@@ -61,13 +69,29 @@ namespace AIMeter
             double interval = p.SavingPower ? 60 : 30;
             if (p.AllowNetwork && (DateTime.Now - fetchedAt).TotalMinutes >= interval && NetworkBackoff.Ready("modal"))
             {
-                fetchedAt = DateTime.Now;
-                Refresh();
+                double? allowance = Allowance();
+                string exe = LocateCli();
+                // The last reading is taken once the read owns the slot, so a read that ended just before is not lost.
+                Func<Reading> read = () =>
+                {
+                    var previous = reading.Latest;
+                    return Read(exe, previous == null ? null : previous.Live, allowance);
+                };
+                // A read already running, such as the periodic one when a refresh is asked for, is the read asked for:
+                // its answer arrives after the request, and starting another would run the CLI twice.
+                if (reading.Busy || reading.Start(p, read)) fetchedAt = DateTime.Now;
             }
-            if (live != null) st.Usage = (DateTime.Now - live.At).TotalMinutes > interval + 2 ? live.AsCache() : live;
-            if (cliMissing) st.Notice = L.T("Install the Modal CLI to see your Modal usage");
-            else if (notSignedIn) st.Notice = L.T("Run 'modal setup' in the Modal CLI to sign in and see your Modal usage");
-            else if (failed) st.Notice = L.T("The Modal CLI could not read your usage: run 'modal billing summary' to see why");
+            st.Refreshing = reading.Busy;
+            var r = reading.Latest;
+            if (r == null)
+            {
+                if (st.Refreshing) st.Notice = L.T("Waiting for the first update");
+                return st;
+            }
+            if (r.Live != null) st.Usage = (DateTime.Now - r.Live.At).TotalMinutes > interval + 2 ? r.Live.AsCache() : r.Live;
+            if (r.CliMissing) st.Notice = L.T("Install the Modal CLI to see your Modal usage");
+            else if (r.NotSignedIn) st.Notice = L.T("Run 'modal setup' in the Modal CLI to sign in and see your Modal usage");
+            else if (r.Failed) st.Notice = L.T("The Modal CLI could not read your usage: run 'modal billing summary' to see why");
             return st;
         }
 
@@ -76,17 +100,17 @@ namespace AIMeter
         /// start or does not finish, and an error (an expired sign-in, no network) is printed instead of the JSON:
         /// either way the last reading is kept, aged into a cached one, and the card says the CLI did not answer.
         /// </summary>
-        internal void Refresh()
+        internal static Reading Read(string exe, Usage last, double? allowanceUsd)
         {
-            string exe = CliPath();
-            cliMissing = exe == null;
-            notSignedIn = !cliMissing && !SignedIn();
-            failed = false;
-            if (cliMissing || notSignedIn) return;
+            var r = new Reading { Live = last };
+            r.CliMissing = exe == null;
+            r.NotSignedIn = !r.CliMissing && !SignedIn();
+            if (r.CliMissing || r.NotSignedIn) return r;
             string json = Probe.Run(exe, "billing summary --json", 30000, Encoding.UTF8);
-            var fresh = json == null ? null : Parse(json, Allowance());
-            if (fresh != null) live = fresh;
-            else failed = true;
+            var fresh = json == null ? null : Parse(json, allowanceUsd);
+            if (fresh != null) r.Live = fresh;
+            else r.Failed = true;
+            return r;
         }
 
         /// <summary>The monthly allowance in USD: the user's monthly budget for "modal" when one is set, else null.</summary>

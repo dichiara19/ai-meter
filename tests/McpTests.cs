@@ -20,6 +20,8 @@ namespace AIMeter
             test("Concurrent MCP refreshes share one collection", RefreshShared);
             test("A call after a refresh sees the new reading before the surfaces apply it", RefreshThenRead);
             test("An MCP refresh respects Retry-After, the minimum interval, pauses and its timeout", RefreshLimits);
+            test("A service still reading in the background at the deadline is reported as timed out, alone", RefreshPending);
+            test("A refresh before the first reading waits for the service asked for while it reads in the background", ColdStartPending);
             test("suggest_service reports unknown room as unknown and ranks it after known room", SuggestUnknown);
             test("Retry-After is read as seconds or an HTTP date and capped", RetryAfter);
             test("MCP relay and pipe carry requests from a separate process", Relay);
@@ -284,6 +286,37 @@ namespace AIMeter
             Assert(Json.Str(Fresh(CallTool(server, "get_limits", "{\"refresh\":true}"), "claude"), "refresh") == "refreshed", "The first refresh failed.");
             var next = Fresh(CallTool(server, "get_limits", "{\"refresh\":true}"), "claude");
             Assert(Json.Str(next, "refresh") == "cached", "The next call used the older snapshot: " + Json.Str(next, "refresh"));
+        }
+
+        private static void RefreshPending()
+        {
+            NetworkBackoff.Clear();
+            // The collection ends, but Claude's read in the background does not.
+            var worker = new FakeWorker(() => { var s = OldClaude(); s.Providers[0].Refreshing = true; return s; });
+            var snap = OldClaude();
+            var server = new McpServer(() => snap, () => false, worker.Gate, TimeSpan.FromMilliseconds(800));
+            var limits = CallTool(server, "get_limits", "{\"refresh\":true}");
+            Assert(Json.Str(Fresh(limits, "claude"), "refresh") == "timed_out", "A read still running was reported as " + Json.Str(Fresh(limits, "claude"), "refresh") + ".");
+            Assert(Json.Str(Fresh(limits, "openrouter"), "refresh") == "cached", "A service not being read was reported as timed out.");
+        }
+
+        private static void ColdStartPending()
+        {
+            NetworkBackoff.Clear();
+            // The first collection starts Claude's read in the background and still has only an old reading.
+            int collections = 0;
+            var worker = new FakeWorker(() =>
+            {
+                if (Interlocked.Increment(ref collections) > 1) return Fixture();
+                var s = OldClaude();
+                s.Providers[0].Refreshing = true;
+                return s;
+            });
+            Snapshot none = null;
+            var server = new McpServer(() => none, () => false, worker.Gate, TimeSpan.FromSeconds(5));
+            var claude = Fresh(CallTool(server, "get_limits", "{\"service\":\"claude\",\"refresh\":true}"), "claude");
+            Assert(Json.Str(claude, "refresh") == "refreshed", "A refresh at start returned while the service was still reading: " + Json.Str(claude, "refresh") + ".");
+            Assert(worker.Collections == 2, worker.Collections + " collections, not the first and the one with the read.");
         }
 
         private static void RefreshLimits()
