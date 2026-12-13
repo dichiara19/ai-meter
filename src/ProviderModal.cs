@@ -24,12 +24,14 @@ namespace AIMeter
             public bool CliMissing;
             public bool NotSignedIn;
             public bool Failed;         // This run gave no answer: the CLI could not start, timed out or printed an error.
+            public double? AllowanceUsd;  // The monthly budget the percentage was worked out against.
         }
 
         // The CLI starts Python and can take up to 30 seconds, so it runs in the background.
         private readonly BackgroundRead<Reading> reading = new BackgroundRead<Reading>("modal");
         internal Func<string> LocateCli = CliPath;   // Replaced by tests with a stand-in CLI.
         private DateTime fetchedAt = DateTime.MinValue;
+        private readonly object due = new object();   // Orders a refresh request against the start of a read.
 
         public override string Id { get { return "modal"; } }
 
@@ -59,7 +61,14 @@ namespace AIMeter
             return File.Exists(Path.Combine(Probe.Home, ".modal.toml")) || !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("MODAL_TOKEN_ID"));
         }
 
-        public override void InvalidateNetwork() { fetchedAt = DateTime.MinValue; }
+        /// <summary>
+        /// A refresh asked for while a read is running joins that read, which is recorded here rather than at the next
+        /// collection: the read may end before then, and its answer, which arrives after the request, is the one asked for.
+        /// </summary>
+        public override void InvalidateNetwork()
+        {
+            lock (due) { if (!reading.Busy) fetchedAt = DateTime.MinValue; }
+        }
 
         public override ProviderState Collect(Probe p)
         {
@@ -67,19 +76,26 @@ namespace AIMeter
             // A month's spend moves slowly, and each read starts the Python CLI, which costs far more than an HTTP
             // request: every 30 minutes, every hour on battery. Refresh in the panel reads it at once.
             double interval = p.SavingPower ? 60 : 30;
-            if (p.AllowNetwork && (DateTime.Now - fetchedAt).TotalMinutes >= interval && NetworkBackoff.Ready("modal"))
+            double? allowance = Allowance();
+            // A reading worked out against another budget, such as one saved while the CLI ran, is read again at once:
+            // its percentage would contradict the budget in Settings.
+            var latest = reading.Latest;
+            bool budgetChanged = latest != null && latest.AllowanceUsd != allowance;
+            // The lock covers only the refresh state and the claim on the read; finding the CLI is left to the read.
+            lock (due)
             {
-                double? allowance = Allowance();
-                string exe = LocateCli();
-                // The last reading is taken once the read owns the slot, so a read that ended just before is not lost.
-                Func<Reading> read = () =>
+                if (p.AllowNetwork && (budgetChanged || (DateTime.Now - fetchedAt).TotalMinutes >= interval) && NetworkBackoff.Ready("modal"))
                 {
-                    var previous = reading.Latest;
-                    return Read(exe, previous == null ? null : previous.Live, allowance);
-                };
-                // A read already running, such as the periodic one when a refresh is asked for, is the read asked for:
-                // its answer arrives after the request, and starting another would run the CLI twice.
-                if (reading.Busy || reading.Start(p, read)) fetchedAt = DateTime.Now;
+                    // The last reading is taken once the read owns the slot, so a read that ended just before is not lost.
+                    Func<Reading> read = () =>
+                    {
+                        var previous = reading.Latest;
+                        return Read(LocateCli(), previous == null ? null : previous.Live, allowance);
+                    };
+                    // A read already running, such as the periodic one when a refresh is asked for, is the read asked
+                    // for: its answer arrives after the request, and starting another would run the CLI twice.
+                    if (reading.Busy || reading.Start(p, read)) fetchedAt = DateTime.Now;
+                }
             }
             st.Refreshing = reading.Busy;
             var r = reading.Latest;
@@ -102,7 +118,7 @@ namespace AIMeter
         /// </summary>
         internal static Reading Read(string exe, Usage last, double? allowanceUsd)
         {
-            var r = new Reading { Live = last };
+            var r = new Reading { Live = last, AllowanceUsd = allowanceUsd };
             r.CliMissing = exe == null;
             r.NotSignedIn = !r.CliMissing && !SignedIn();
             if (r.CliMissing || r.NotSignedIn) return r;

@@ -21,7 +21,9 @@ namespace AIMeter
             test("A command whose child holds its output open is ended at the same deadline", HeldOutput);
             test("An MCP refresh waits for a service read in the background, and a second caller joins it", RefreshWaitsForRead);
             test("A service still reading at an MCP refresh's deadline does not discard the others' new readings", RefreshPartlyPending);
-            test("A refresh asked for while Modal's CLI is running joins that read and does not run the CLI again", RefreshJoinsRunningRead);
+            test("A refresh asked for while Modal's CLI is running joins that read and does not run the CLI again", () => RefreshJoinsRunningRead(true));
+            test("A refresh asked for while Modal's CLI is running joins that read even when it ends before the next collection", () => RefreshJoinsRunningRead(false));
+            test("A Modal budget saved while the CLI runs is applied by reading again, not left for the next interval", BudgetSavedDuringRead);
         }
 
         private static void Assert(bool condition, string message) { if (!condition) throw new Exception(message); }
@@ -212,36 +214,65 @@ namespace AIMeter
             Assert(result.Pending.SetEquals(new[] { "fixture-slow" }), "Pending lists " + string.Join(",", result.Pending) + ", not only the slow service.");
         }
 
-        private static void RefreshJoinsRunningRead()
+        /// <summary>A refresh during the periodic read; the collector next runs while the read is still going, or only after it ended.</summary>
+        private static void RefreshJoinsRunningRead(bool collectWhileRunning)
+        {
+            WithModalFixture((modal, collector, finished, calls) =>
+            {
+                Assert(Card(collector.Collect(true, false), "modal").Refreshing, "The periodic read did not start.");
+                modal.InvalidateNetwork();   // A refresh asked for while the periodic read runs.
+                if (collectWhileRunning) Assert(Card(collector.Collect(true, false), "modal").Refreshing, "The refresh did not wait for the running read.");
+                Assert(finished.WaitOne(15000), "The read did not end.");
+                var card = Card(collector.Collect(true, false), "modal");
+                Assert(!card.Refreshing && card.Usage != null, "The refresh started a second read after the first ended.");
+                Assert(File.ReadAllLines(calls).Length == 1, "The CLI ran " + File.ReadAllLines(calls).Length + " times for one refresh.");
+            });
+        }
+
+        private static void BudgetSavedDuringRead()
+        {
+            WithModalFixture((modal, collector, finished, calls) =>
+            {
+                Assert(Card(collector.Collect(true, false), "modal").Refreshing, "The periodic read did not start.");
+                // A monthly budget saved while the CLI runs, which asks for a refresh as Settings does.
+                Settings.Current.Budgets["modal"] = "10|month";
+                modal.InvalidateNetwork();
+                Assert(finished.WaitOne(15000), "The read did not end.");
+                Assert(Card(collector.Collect(true, false), "modal").Refreshing, "A reading worked out against the old budget was kept.");
+                Assert(finished.WaitOne(15000), "The second read did not end.");
+                var card = Card(collector.Collect(true, false), "modal");
+                var window = card.Usage == null ? null : card.Usage.Windows.FirstOrDefault();
+                Assert(window != null && Math.Abs(window.Used - 15) < 0.001, "The new budget was not applied to the month's cost.");
+                Assert(File.ReadAllLines(calls).Length == 2, "The CLI ran " + File.ReadAllLines(calls).Length + " times, not once per budget.");
+            });
+        }
+
+        /// <summary>Modal with a stand-in CLI that notes each run in the file given, takes about two seconds and answers with a month's cost of 1.5 USD.</summary>
+        private static void WithModalFixture(Action<ModalProvider, Collector, AutoResetEvent, string> body)
         {
             string folder = Path.Combine(Path.GetTempPath(), "AIMeter-modal-" + Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(folder);
             string cli = Path.Combine(folder, "modal.cmd"), calls = Path.Combine(folder, "calls.txt");
-            // A stand-in CLI that notes each run, takes about two seconds and answers with a month's cost.
             File.WriteAllText(cli, "@echo run>>\"%~dp0calls.txt\"\r\n@ping -n 3 127.0.0.1 >nul\r\n@echo {\"metered_cost\":\"1.5\"}\r\n");
             string savedToken = Environment.GetEnvironmentVariable("MODAL_TOKEN_ID");
             bool savedEnabled = Settings.Current.ModalEnabled;
+            var savedBudgets = new Dictionary<string, string>(Settings.Current.Budgets);
             var finished = new AutoResetEvent(false);
             var modal = new ModalProvider { LocateCli = () => cli };
             try
             {
                 Environment.SetEnvironmentVariable("MODAL_TOKEN_ID", "fixture");
                 Settings.Current.ModalEnabled = true;
+                Settings.Current.Budgets.Remove("modal");
                 NetworkBackoff.Clear();
-                var collector = new Collector(Settings.Current, new List<Provider> { modal }, () => finished.Set());
-                Assert(Card(collector.Collect(true, false), "modal").Refreshing, "The periodic read did not start.");
-                modal.InvalidateNetwork();   // A refresh asked for while the periodic read runs.
-                Assert(Card(collector.Collect(true, false), "modal").Refreshing, "The refresh did not wait for the running read.");
-                Assert(finished.WaitOne(15000), "The read did not end.");
-                var card = Card(collector.Collect(true, false), "modal");
-                Assert(!card.Refreshing && card.Usage != null, "The refresh started a second read after the first ended.");
-                Assert(File.ReadAllLines(calls).Length == 1, "The CLI ran " + File.ReadAllLines(calls).Length + " times for one refresh.");
+                body(modal, new Collector(Settings.Current, new List<Provider> { modal }, () => finished.Set()), finished, calls);
             }
             finally
             {
-                finished.WaitOne(15000);   // A second read, if one started, ends before its folder goes.
+                finished.WaitOne(15000);   // A further read, if one started, ends before its folder goes.
                 Environment.SetEnvironmentVariable("MODAL_TOKEN_ID", savedToken);
                 Settings.Current.ModalEnabled = savedEnabled;
+                Settings.Current.Budgets = savedBudgets;
                 try { Directory.Delete(folder, true); } catch (IOException) { }
             }
         }

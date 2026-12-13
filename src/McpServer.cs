@@ -306,11 +306,26 @@ namespace AIMeter
                     {
                         var reading = pick(outcome.Snapshot).Where(p => p.Refreshing).Select(p => p.Id).ToList();
                         var left = timeout - (DateTime.UtcNow - started);
-                        if (reading.Count > 0 && left > TimeSpan.Zero)
+                        if (reading.Count > 0)
                         {
-                            var joined = gate.Request(reading, false, outcome.Snapshot, left);
-                            joined.RequestedAt = outcome.RequestedAt;   // The other services count from the first collection.
-                            outcome = joined;
+                            // With no time left, the services still reading have missed the deadline without a wait.
+                            var joined = left > TimeSpan.Zero ? gate.Request(reading, false, outcome.Snapshot, left) : null;
+                            if (joined == null || joined.TimedOut || joined.Paused)
+                            {
+                                // The first collection finished, so only the services still reading missed the deadline
+                                // or the pause: the others keep the readings it brought.
+                                if (joined != null) foreach (var skipped in joined.Skipped) outcome.Skipped[skipped.Key] = skipped.Value;
+                                foreach (var id in reading.Where(id => !outcome.Skipped.ContainsKey(id)))
+                                {
+                                    if (joined != null && joined.Paused) outcome.Skipped[id] = "paused";
+                                    else outcome.Pending.Add(id);
+                                }
+                            }
+                            else
+                            {
+                                joined.RequestedAt = outcome.RequestedAt;   // The other services count from the first collection.
+                                outcome = joined;
+                            }
                         }
                     }
                 }
