@@ -65,8 +65,10 @@ namespace AIMeter
             return Choose(cards, holders);
         }
 
-        /// <summary>How many hardware cards DXGI lists, whether or not their counters can be read; 0 when DXGI cannot tell.</summary>
-        public static int CardCount { get { Refresh(); return adapters == null ? 0 : adapters.Count; } }
+        /// <summary>How many separate cards are known, including linked physical cards; 0 when cards cannot be told apart.</summary>
+        public static int CardCount { get { Refresh(); return SeparateCount(cards); } }
+
+        internal static int SeparateCount(IEnumerable<GpuCard> list) { return list == null ? 0 : list.Count(c => c.Separate); }
 
         internal static GpuCard Choose(IList<GpuCard> cards, IEnumerable<uint> holders)
         {
@@ -95,7 +97,7 @@ namespace AIMeter
         private struct RawItem { public IntPtr Name; public RawCounter Raw; }
 
         /// <summary>One instance of a PDH counter: its name, its status and its value.</summary>
-        internal struct Sample
+        internal sealed class Sample
         {
             public string Instance;
             public uint Status;
@@ -116,44 +118,76 @@ namespace AIMeter
             readAt = DateTime.Now;
             var processes = new List<Sample>();
             var adapterSamples = new List<Sample>();
-            try { ReadCounters(processes, adapterSamples); }
+            bool collected = false;
+            try { collected = ReadCounters(processes, adapterSamples); }
             catch (DllNotFoundException) { }
             catch (EntryPointNotFoundException) { }
-            if (processes.Count > 0) byPid = SumByProcess(processes, null);
-            if (adapters == null || (DateTime.Now - adaptersReadAt).TotalMinutes >= 10)
+            if (collected) byPid = SumByProcess(processes, null);
+            bool adaptersUpdated = adapters == null || (DateTime.Now - adaptersReadAt).TotalMinutes >= 10;
+            if (adaptersUpdated)
             {
                 adaptersReadAt = DateTime.Now;
                 adapters = DxgiCards();
             }
-            cards = Cards(adapters, processes, adapterSamples);
+            cards = NextCards(cards, adapters, processes, adapterSamples, collected, adaptersUpdated);
             if (cards.Count == 0) cards = new List<GpuCard> { Combined(adapterSamples) };
+        }
+
+        /// <summary>
+        /// Updates the card list after a refresh. When the counters could not be read, the last reading stays, as long
+        /// as the cards are the same: a re-read of the adapters that finds the same hardware keeps it too. New or
+        /// removed hardware, or no reading yet, builds the cards from what is known.
+        /// </summary>
+        internal static List<GpuCard> NextCards(List<GpuCard> previous, IEnumerable<DxgiCard> adapters, IList<Sample> processes, IList<Sample> adapterSamples, bool collected, bool adaptersUpdated)
+        {
+            if (!collected && previous != null && previous.Count > 0 && (!adaptersUpdated || SameHardware(previous, adapters))) return previous;
+            return Cards(adapters, processes, adapterSamples);
+        }
+
+        /// <summary>Whether the cards were built from these adapters: the same LUIDs, compared without the physical index.</summary>
+        private static bool SameHardware(IEnumerable<GpuCard> cards, IEnumerable<DxgiCard> adapters)
+        {
+            var known = new HashSet<string>(cards.Where(c => c.Separate).Select(c => c.Key.Substring(0, c.Key.IndexOf("_PHYS_", StringComparison.Ordinal))));
+            return known.SetEquals((adapters ?? Enumerable.Empty<DxgiCard>()).Select(a => a.Luid));
         }
 
         /// <summary>
         /// The "Dedicated Usage" counters of "GPU Process Memory" (VRAM, as in Task Manager) and "GPU Adapter Memory",
         /// through PDH: English names in every Windows language and a far lower start-up cost than reading the whole
-        /// category. A query that cannot be set up is closed, so the next reading tries again.
+        /// category. A query that cannot be set up or collected is closed, so the next reading tries again; returns
+        /// whether the counters were collected. A counter whose values cannot be read fails the whole reading, so the
+        /// cards and the processes on them always come from the same reading.
         /// </summary>
-        private static void ReadCounters(List<Sample> processes, List<Sample> adapterSamples)
+        private static bool ReadCounters(List<Sample> processes, List<Sample> adapterSamples)
         {
             if (query == IntPtr.Zero)
             {
-                if (PdhOpenQuery(null, IntPtr.Zero, out query) != 0) { query = IntPtr.Zero; return; }
+                if (PdhOpenQuery(null, IntPtr.Zero, out query) != 0) { query = IntPtr.Zero; return false; }
                 if (PdhAddEnglishCounter(query, @"\GPU Process Memory(*)\Dedicated Usage", IntPtr.Zero, out counter) != 0)
                 {
                     PdhCloseQuery(query);
-                    query = IntPtr.Zero;
-                    return;
+                    query = counter = sharedCounter = adapterCounter = IntPtr.Zero;
+                    return false;
                 }
                 // Without this counter only the shared figures are missing.
                 if (PdhAddEnglishCounter(query, @"\GPU Process Memory(*)\Shared Usage", IntPtr.Zero, out sharedCounter) != 0) sharedCounter = IntPtr.Zero;
                 // Without this counter each card's usage falls back to the sum of its processes.
                 if (PdhAddEnglishCounter(query, @"\GPU Adapter Memory(*)\Dedicated Usage", IntPtr.Zero, out adapterCounter) != 0) adapterCounter = IntPtr.Zero;
             }
-            if (PdhCollectQueryData(query) != 0) return;
-            processes.AddRange(ReadSamples(counter));
-            sharedByPid = sharedCounter == IntPtr.Zero ? new Dictionary<uint, long>() : SumByProcess(ReadSamples(sharedCounter), null);
-            if (adapterCounter != IntPtr.Zero) adapterSamples.AddRange(ReadSamples(adapterCounter));
+            if (PdhCollectQueryData(query) != 0)
+            {
+                PdhCloseQuery(query);
+                query = counter = sharedCounter = adapterCounter = IntPtr.Zero;
+                return false;
+            }
+            var dedicated = ReadSamples(counter);
+            var shared = sharedCounter == IntPtr.Zero ? new List<Sample>() : ReadSamples(sharedCounter);
+            var onAdapters = adapterCounter == IntPtr.Zero ? new List<Sample>() : ReadSamples(adapterCounter);
+            if (dedicated == null || shared == null || onAdapters == null) return false;
+            processes.AddRange(dedicated);
+            sharedByPid = SumByProcess(shared, null);
+            adapterSamples.AddRange(onAdapters);
+            return true;
         }
 
         /// <summary>
@@ -193,17 +227,20 @@ namespace AIMeter
             return new GpuCard { Total = total, Used = Math.Min(card, total > 0 ? total : long.MaxValue), ByProcess = byPid };
         }
 
-        /// <summary>Every instance of one PDH counter; empty when it cannot be read.</summary>
+        private const uint PdhMoreData = 0x800007D2;   // PDH_MORE_DATA: the size of the buffer the values need.
+
+        /// <summary>Every instance of one PDH counter: empty when it has none, null when its values cannot be read.</summary>
         private static List<Sample> ReadSamples(IntPtr handle)
         {
             var samples = new List<Sample>();
             uint size = 0, count;
-            PdhGetRawCounterArray(handle, ref size, out count, IntPtr.Zero);
+            uint status = PdhGetRawCounterArray(handle, ref size, out count, IntPtr.Zero);
+            if (status != PdhMoreData) return status == 0 ? samples : null;   // No instances, or no answer.
             if (size == 0) return samples;
             IntPtr buf = Marshal.AllocHGlobal((int)size);
             try
             {
-                if (PdhGetRawCounterArray(handle, ref size, out count, buf) != 0) return samples;
+                if (PdhGetRawCounterArray(handle, ref size, out count, buf) != 0) return null;
                 int step = Marshal.SizeOf(typeof(RawItem));
                 for (int k = 0; k < count; k++)
                 {
@@ -229,10 +266,12 @@ namespace AIMeter
             var map = new Dictionary<uint, long>();
             foreach (var sample in samples)
             {
+                if (sample == null || !sample.Valid) continue;
                 string name = sample.Instance;
+                if (name == null || !name.StartsWith("pid_", StringComparison.OrdinalIgnoreCase)) continue;
                 int us = name.IndexOf('_', 4);
                 uint pid;
-                if (!name.StartsWith("pid_", StringComparison.OrdinalIgnoreCase) || us < 0 || !uint.TryParse(name.Substring(4, us - 4), out pid)) continue;
+                if (us < 0 || !uint.TryParse(name.Substring(4, us - 4), out pid)) continue;
                 if (card != null && CardKey(name) != card) continue;
                 long v;
                 map.TryGetValue(pid, out v);
@@ -278,7 +317,7 @@ namespace AIMeter
         }
 
         [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
-        private struct AdapterDescription
+        private struct AdapterDescription : IEquatable<AdapterDescription>
         {
             [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string Description;
             public uint VendorId, DeviceId, SubSysId, Revision;
@@ -286,6 +325,45 @@ namespace AIMeter
             public uint LuidLow;
             public int LuidHigh;
             public uint Flags;
+
+            public bool Equals(AdapterDescription other)
+            {
+                return string.Equals(Description, other.Description, StringComparison.Ordinal)
+                    && VendorId == other.VendorId
+                    && DeviceId == other.DeviceId
+                    && SubSysId == other.SubSysId
+                    && Revision == other.Revision
+                    && DedicatedVideoMemory == other.DedicatedVideoMemory
+                    && DedicatedSystemMemory == other.DedicatedSystemMemory
+                    && SharedSystemMemory == other.SharedSystemMemory
+                    && LuidLow == other.LuidLow
+                    && LuidHigh == other.LuidHigh
+                    && Flags == other.Flags;
+            }
+
+            public override bool Equals(object obj)
+            {
+                return obj is AdapterDescription && Equals((AdapterDescription)obj);
+            }
+
+            public override int GetHashCode()
+            {
+                unchecked
+                {
+                    int hash = Description == null ? 0 : StringComparer.Ordinal.GetHashCode(Description);
+                    hash = (hash * 397) ^ (int)VendorId;
+                    hash = (hash * 397) ^ (int)DeviceId;
+                    hash = (hash * 397) ^ (int)SubSysId;
+                    hash = (hash * 397) ^ (int)Revision;
+                    hash = (hash * 397) ^ DedicatedVideoMemory.GetHashCode();
+                    hash = (hash * 397) ^ DedicatedSystemMemory.GetHashCode();
+                    hash = (hash * 397) ^ SharedSystemMemory.GetHashCode();
+                    hash = (hash * 397) ^ (int)LuidLow;
+                    hash = (hash * 397) ^ LuidHigh;
+                    hash = (hash * 397) ^ (int)Flags;
+                    return hash;
+                }
+            }
         }
 
         // Only the methods called are declared with their signatures; the others hold their places in the table.
@@ -336,7 +414,7 @@ namespace AIMeter
                         if (memory <= 0) continue;
                         result.Add(new DxgiCard
                         {
-                            Luid = ("luid_0x" + ((uint)d.LuidHigh).ToString("X8", CultureInfo.InvariantCulture) + "_0x" + d.LuidLow.ToString("X8", CultureInfo.InvariantCulture)).ToUpperInvariant(),
+                            Luid = "LUID_0X" + ((uint)d.LuidHigh).ToString("X8", CultureInfo.InvariantCulture) + "_0X" + d.LuidLow.ToString("X8", CultureInfo.InvariantCulture),
                             Name = d.Description,
                             Total = memory,
                         });

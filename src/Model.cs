@@ -351,7 +351,7 @@ namespace AIMeter
                 }
                 if (p.Catalogue != null) foreach (var m in p.Catalogue.Models) sb.Append(m.Id).Append(m.Expires);
                 foreach (var s in p.Sessions) sb.Append(s.Kind).Append(s.Title).Append(s.Status).Append(s.Model).Append(s.Note);
-                if (p.Models != null) sb.Append(p.GpuUsed >> 28).Append(p.RamUsed >> 28).Append(p.WslUsed >> 28).Append(p.WslHeld >> 28).Append(p.WslSwapUsed >> 28);
+                if (p.Models != null) sb.Append(p.GpuUsed >> 28).Append(p.GpuTotal >> 28).Append(p.GpuModels >> 28).Append(p.RamUsed >> 28).Append(p.WslUsed >> 28).Append(p.WslHeld >> 28).Append(p.WslSwapUsed >> 28);
                 if (p.Models != null)
                     foreach (var m in p.Models)
                     {

@@ -18,6 +18,10 @@ namespace AIMeter
             test("The card shown is the one with the models, otherwise the largest, and its models' part is its own", CardShown);
             test("Models sharing a server's port share its processes, so they are placed on its card together", SharedPort);
             test("A card the counters do not list, or no counters at all, keeps the card with its memory", CardsWithoutCounters);
+            test("A failed counter collection keeps the previous cards' usage and processes", FailedCollectionKeepsCards);
+            test("Invalid GPU process samples are skipped when summing per process", InvalidProcessSamplesSkipped);
+            test("Linked adapters are counted as separate cards, and a combined card counts as none", LinkedAdapterCardCount);
+            test("Snapshot signatures include the card's total memory and its models' share", SnapshotSignatureGpuFields);
             test("DXGI lists hardware cards by the LUID the counters use", LiveCards);
         }
 
@@ -160,6 +164,77 @@ namespace AIMeter
             var single = GpuMemory.Cards(adapters.Skip(1), new List<GpuMemory.Sample>(), new List<GpuMemory.Sample> { Sample("luid_0x00000000_0x00019EB7_phys_0", 5 * Gb) }).Single();
             Assert(single.Used == 5 * Gb && LocalProvider.ModelsOnCard(new[] { model }, single, 1) == 4 * Gb, "Missing process figures erased the server's figure on the only card.");
             Assert(LocalProvider.ModelsOnCard(new[] { model }, none.Single(c => c.Name == "Discrete"), 2) == 0, "Missing process figures placed a model on one of two cards.");
+        }
+
+        private static void FailedCollectionKeepsCards()
+        {
+            var adapters = new[]
+            {
+                new GpuMemory.DxgiCard { Luid = Integrated, Name = "Integrated", Total = 2 * Gb },
+                new GpuMemory.DxgiCard { Luid = Discrete, Name = "Discrete", Total = 8 * Gb },
+            };
+            var previous = HybridLaptop();
+            var empty = new List<GpuMemory.Sample>();
+
+            // A transient PDH failure keeps the previous cards intact.
+            var kept = GpuMemory.NextCards(previous, adapters, empty, empty, false, false);
+            var discrete = kept.Single(c => c.Name == "Discrete");
+            Assert(ReferenceEquals(kept, previous) && discrete.Used == 4 * Gb + Gb / 8 && discrete.UsageOf(new uint[] { 10 }) == 4 * Gb,
+                "A failed collection wiped the previous cards' usage or processes.");
+
+            // Without previous cards, or when adapters were just re-read, cards are built from what is available.
+            var initial = GpuMemory.NextCards(new List<GpuCard>(), adapters, empty, empty, false, false);
+            Assert(initial.Count == 2 && initial.All(c => c.Used == 0), "A failed initial collection did not build cards from the adapters.");
+            // Re-reading the adapters during an outage keeps the reading while the hardware is the same.
+            Assert(ReferenceEquals(GpuMemory.NextCards(previous, adapters.Reverse(), empty, empty, false, true), previous),
+                "Re-reading the same adapters during a failed collection discarded the last reading.");
+            var refreshedAdapters = GpuMemory.NextCards(previous, adapters.Skip(1), empty, empty, false, true);
+            Assert(refreshedAdapters.Count == 1 && refreshedAdapters[0].Name == "Discrete" && refreshedAdapters[0].Used == 0,
+                "New hardware did not rebuild the cards.");
+        }
+
+        private static void InvalidProcessSamplesSkipped()
+        {
+            var samples = new List<GpuMemory.Sample>
+            {
+                Sample("pid_10_luid_0x00000000_0x00019EB7_phys_0", 2 * Gb, 0),
+                Sample("pid_10_luid_0x00000000_0x00019EB7_phys_0#1", Gb, 1),
+                Sample("pid_10_luid_0x00000000_0x00019EB7_phys_0#2", 5 * Gb, 0xC0000BBA),
+                Sample("pid_20_luid_0x00000000_0x00019EB7_phys_0", 4 * Gb, 0xC0000BBA),
+            };
+            var all = GpuMemory.SumByProcess(samples, null);
+            Assert(all.Count == 1 && all[10] == 3 * Gb && !all.ContainsKey(20), "An invalid process sample was summed over all cards.");
+            var onDiscrete = GpuMemory.SumByProcess(samples, Discrete + "_PHYS_0");
+            Assert(onDiscrete.Count == 1 && onDiscrete[10] == 3 * Gb && !onDiscrete.ContainsKey(20), "An invalid process sample was summed on a card.");
+        }
+
+        private static void LinkedAdapterCardCount()
+        {
+            var linked = GpuMemory.Cards(
+                new[] { new GpuMemory.DxgiCard { Luid = Discrete, Name = "Linked", Total = 8 * Gb } },
+                new List<GpuMemory.Sample>
+                {
+                    Sample("pid_10_luid_0x00000000_0x00019EB7_phys_0", 2 * Gb),
+                    Sample("pid_20_luid_0x00000000_0x00019EB7_phys_1", 3 * Gb),
+                },
+                new List<GpuMemory.Sample>());
+            Assert(linked.Count == 2 && GpuMemory.SeparateCount(linked) == 2, "Linked physical cards were not counted separately.");
+            Assert(GpuMemory.SeparateCount(new[] { new GpuCard { Total = 8 * Gb } }) == 0, "A combined card was counted as a separate card.");
+            Assert(GpuMemory.SeparateCount(new List<GpuCard>()) == 0, "An empty card list gave a non-zero card count.");
+        }
+
+        private static void SnapshotSignatureGpuFields()
+        {
+            long step = 256L << 20;
+            var first = new Snapshot();
+            first.Providers.Add(new ProviderState { Id = "local", Running = true, GpuUsed = 4 * Gb, GpuTotal = 8 * Gb, GpuModels = 2 * Gb, Models = new List<LocalModel>() });
+            var differentTotal = new Snapshot();
+            differentTotal.Providers.Add(new ProviderState { Id = "local", Running = true, GpuUsed = 4 * Gb, GpuTotal = 8 * Gb + step, GpuModels = 2 * Gb, Models = new List<LocalModel>() });
+            var differentModels = new Snapshot();
+            differentModels.Providers.Add(new ProviderState { Id = "local", Running = true, GpuUsed = 4 * Gb, GpuTotal = 8 * Gb, GpuModels = 2 * Gb + step, Models = new List<LocalModel>() });
+            string baseSig = first.Signature(), totalSig = differentTotal.Signature(), modelsSig = differentModels.Signature();
+            Assert(baseSig.Substring(baseSig.IndexOf('|')) != totalSig.Substring(totalSig.IndexOf('|')), "A change in GpuTotal did not change the snapshot signature.");
+            Assert(baseSig.Substring(baseSig.IndexOf('|')) != modelsSig.Substring(modelsSig.IndexOf('|')), "A change in GpuModels did not change the snapshot signature.");
         }
 
         private static void LiveCards()
