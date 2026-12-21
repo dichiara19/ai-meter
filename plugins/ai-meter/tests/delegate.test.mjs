@@ -1386,3 +1386,67 @@ test("the wait command ends when the job does and prints its report, for a coord
     waiter.kill();
   }
 });
+
+function codexStop(session_id, extra = {}) {
+  const root = join(here, "..");
+  const hooks = JSON.parse(readFileSync(join(root, "plugin.json"), "utf8")).extensions["com.openai"].hooks;
+  const command = JSON.parse(readFileSync(join(root, hooks), "utf8")).hooks.Stop[0].hooks[0];
+  const output = execFileSync(process.platform === "win32" ? command.commandWindows : command.command, {
+    shell: true, env: { ...process.env, PLUGIN_ROOT: root }, encoding: "utf8",
+    input: JSON.stringify({ hook_event_name: "Stop", session_id, stop_hook_active: false, ...extra }),
+  });
+  return output ? JSON.parse(output) : null;
+}
+
+test("Codex shares a server across threads but only the owning thread sees a reminder or unread end", async () => {
+  const { workspace } = setUp({ candidates: [pi] });
+  const { server, send, answer } = mcpServer();
+  const invoke = async (id, threadId, name, args = {}) => {
+    send({ id, method: "tools/call", params: { name, arguments: args, _meta: { threadId, sessionId: "root" } } });
+    return (await answer(id)).result.structuredContent;
+  };
+  try {
+    send({ id: 1, method: "initialize", params: { clientInfo: { name: "codex-mcp-client" } } });
+    const job = await invoke(2, "root", "delegate", { task: "private task", workspace });
+    await jobs.wait(job.job_id, 30);
+    assert.equal(codexStop("other"), null);
+    assert.equal(codexStop("root", { stop_hook_active: true }), null);
+    assert.equal(codexStop("root", { hook_event_name: "SubagentStop" }), null);
+    assert.equal(codexStop(undefined), null);
+    const reminder = codexStop("root");
+    assert.equal(reminder.decision, "block");
+    assert.match(reminder.reason, /delegate_result/);
+    assert.ok(reminder.reason.includes(job.job_id));
+    assert.doesNotMatch(reminder.reason, /private task/);
+    assert.equal((await invoke(3, "other", "delegate_candidates")).ended_jobs, undefined);
+    assert.equal((await invoke(4, "root", "delegate_candidates")).ended_jobs[0].job_id, job.job_id);
+    assert.equal((await invoke(5, "root", "delegate_result", { job_id: job.job_id })).answer, "echo: private task");
+    assert.equal(codexStop("root"), null);
+  } finally {
+    server.kill();
+  }
+});
+
+test("a Codex wait timeout names every pending id and explains how to resume a yielded Code Mode cell", async () => {
+  const { workspace } = setUp({ candidates: [pi], behaviour: { pi: "hang" } });
+  const { server, send, answer } = mcpServer();
+  const ids = [];
+  try {
+    send({ id: 1, method: "initialize", params: { clientInfo: { name: "codex-mcp-client" } } });
+    const _meta = { threadId: "root" };
+    for (const id of [2, 3]) {
+      send({ id, method: "tools/call", params: { name: "delegate", _meta, arguments: { task: "x", workspace } } });
+      ids.push((await answer(id)).result.structuredContent.job_id);
+    }
+    send({ id: 4, method: "tools/call", params: { name: "delegate_wait", _meta, arguments: { job_ids: ids, wait_seconds: 0 } } });
+    const { next } = (await answer(4)).result.structuredContent;
+    assert.ok(next.includes(JSON.stringify(ids)));
+    assert.match(next, /yield_time_ms 60000.*resume.*wait/);
+    const { reason } = codexStop("root");
+    assert.match(reason, /delegate_wait/);
+    for (const id of ids) assert.ok(reason.includes(id));
+  } finally {
+    server.kill();
+    await Promise.all(ids.map((id) => jobs.cancel(id)));
+  }
+});
