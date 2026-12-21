@@ -132,7 +132,7 @@ async function settle(id, endedAs = "failed") {
 
 /**
  * Record a job and start its worker. options: task, workspace, mode, client, timeout_seconds and optional pins;
- * session, the MCP server's own id, so that the jobs its coordinator started can be told apart; client_request_id, an
+ * session, the coordinating thread or server id, so that the jobs its coordinator started can be told apart; client_request_id, an
  * idempotency key: a call that repeats one returns the job the first call started (reused: true) instead of starting
  * another, and a call that reuses one for a different task is refused.
  */
@@ -261,10 +261,10 @@ export function markDelivered(id) {
   if (!existsSync(deliveredFile(id))) writeFileSync(deliveredFile(id), new Date().toISOString());
 }
 
-/** The ended jobs of one MCP server's session whose report has not reached the coordinator yet, newest first. */
-export function undelivered(session) {
+/** Unread ends in one session, newest first. A Stop hook can also remind the coordinator of running jobs. */
+export function undelivered(session, { includeRunning = false } = {}) {
   if (!session) return [];
-  return list(Infinity).filter((job) => job.session === session && ENDED.has(job.status) && !existsSync(deliveredFile(job.id)));
+  return list(Infinity).filter((job) => job.session === session && (includeRunning || ENDED.has(job.status)) && !existsSync(deliveredFile(job.id)));
 }
 
 export const hasEnded = (job) => ENDED.has(job.status);

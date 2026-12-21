@@ -38,6 +38,8 @@ codex plugin add ai-meter@ai-meter
 
 Codex copies the plugin into `~/.codex/plugins/cache`; `codex plugin marketplace upgrade` updates it. A local checkout also works as the marketplace: pass its folder instead of `dichiara19/ai-meter`.
 
+For the optional Codex reminder, review the plugin's [Stop hook](hooks/codex.json) and [script](scripts/codex-stop.mjs) in Codex before trusting it. A headless run needs trust set up beforehand. The blocking wait works without hook trust, including when you register only the MCP server.
+
 ## Use
 
 Ask in your own words, for example "delegate to a free model: read `src/Leases.cs` and list what each public method does". In Claude Code the skill is also `/ai-meter:delegate`.
@@ -74,8 +76,9 @@ A job runs in its own worker process, so it outlives the call that started it.
 **Following a job without polling.** The design follows T3 Code's `delegate_task` ([plan](../../docs/plans/t3-style-delegation.md)).
 - **A job still running.** Its report carries `next`, which says what the coordinator does instead of asking again, and `wait_command`, a shell command (`node delegate.mjs wait <job>`) that ends when the job does and prints its report.
 - **Claude Code** runs that command in the background, and wakes when it ends.
+- **Codex** does other work, then calls `delegate_wait` for all pending jobs before finishing the turn. It follows `next` again if the wait expires or jobs remain. The optional Stop hook gives at most one reminder per turn for unread reports and jobs still running. It passes only job ids. Reading the report through a tool acknowledges it. Neither the hook nor a background command can restart an idle turn.
 - **Other coordinators** are told to call `delegate_wait` once they have no other work left.
-- **Reports not yet read.** Each MCP server is one coordinator's session. Every answer lists in `ended_jobs` the session's jobs that ended and whose report the coordinator has not read yet. A report of an ended job counts as read once a tool or the wait command returns it.
+- **Reports not yet read.** Codex identifies the thread on each tool call. Without this metadata, a session lasts for the MCP server process. Every answer lists in `ended_jobs` the session's jobs that ended and whose report the coordinator has not read yet. A report of an ended job counts as read once a tool or the wait command returns it.
 
 **The report** (`delegate_result`, and `delegate` when the job ends within `wait_seconds`) is meant to let the coordinator judge the result without opening the logs.
 - `status`, `error` (only when the job did not complete) and `duration_seconds`, from the job's creation to its end. When the agent's events do not say why it failed, as when Pi exits without a key, `error` adds its exit code and the last line of its error output, such as "No API key found for openrouter.".
@@ -165,7 +168,22 @@ For the same model, the agent with the smaller fixed cost per request comes firs
 - **Claude Code.** The skill loads as `ai-meter:delegate`; each tool call appears as an MCP call to `ai-meter-delegate` with its arguments, and its JSON result. A job in the background shows as the background command running `wait_command`, when the coordinator follows `next`; otherwise not until it reads `delegate_result` or `delegate_wait`.
 - **Codex.** `codex mcp list` shows `ai-meter-delegate` from the plugin's cache folder. Tool calls appear as MCP calls in the session.
 
-Checked with Claude Code 2.1.316 run headless (`claude -p`) and with Codex 0.163.0's plugin and MCP listings. The interactive screens of both were not observed yet.
+Checked with Claude Code 2.1.316 run headless (`claude -p`) and Codex CLI 0.179.0 in WSL. In two `codex exec --json` runs with a local marketplace, fake AI Meter and fake Pi, one job took a single `delegate_wait` in Code Mode. In the other, the trusted Stop hook continued the turn after a premature final answer and Codex read the report with `delegate_result`.
+
+<details>
+<summary>Why Codex waits and how the hook works (0.179.0)</summary>
+
+Sources relative to [openai/codex at rust-v0.179.0](https://github.com/openai/codex/tree/rust-v0.179.0/codex-rs).
+
+- The app-server client has `turn/start` and `turn/steer` (`app-server-protocol/src/protocol/common.rs:1198–1215`). A stdio MCP server has neither. The unified execution watcher emits a command-end event (`core/src/unified_exec/async_watcher.rs:154–217`). Legacy `notify` launches a program after a turn and ignores its output (`hooks/src/legacy_notify.rs:32–44,136–158`). Neither prompts the model. An ordinary `codex exec` shuts down after completion (`exec/src/lib.rs:1778–1794`).
+- `hooks` is on by default (`features/src/lib.rs:1735–1738`, formerly `codex_hooks` in `features/src/legacy.rs:49`). The events are PreModelRequest, PostModelRequest, PreToolUse, PermissionRequest, PostToolUse, PreCompact, PostCompact, SessionStart, SessionEnd, UserPromptSubmit, SubagentStart, SubagentStop, Stop and Interrupt (`hooks/src/lib.rs:29–44`).
+- SessionStart and UserPromptSubmit can add `additionalContext`. Stop has no such field. It accepts `decision: "block"` with a non-empty `reason` or exit 2 with feedback on stderr. `continue: false` stops processing. Only synchronous hooks can affect control flow (`hooks/src/schema.rs:421–497`, `hooks/src/events/stop.rs:268–340`, `hooks/src/engine/mod.rs:265–267`). Codex feeds the reason back and sets `stop_hook_active` (`core/src/session/turn.rs:949–966`). The script then stays silent.
+- Codex loads `skills/` and `mcp.json` by convention and takes hooks from `extensions.com.openai` (`plugin-materialization/src/agent_plugin_manifest.rs:169–170,184–195,211–214`). MCP `_meta.threadId` matches the root Stop event's `session_id` (`core/src/mcp_tool_call.rs:705–710,1703–1721`, `core/src/session/session.rs:1106–1117`, `core/src/hook_runtime.rs:499–509`). This keeps reminders separate when threads share a process.
+- The default MCP timeout is 300 s. `tool_timeout_sec` has no separate cap beyond a valid duration. A shorter caller deadline wins (`codex-mcp/src/rmcp_client.rs:128`, `config/src/mcp_types.rs:442–444,749–755`, `codex-mcp/src/connection_manager.rs:640–644,1677–1682`). The portable stdio manifest accepts only `type`, `command`, `args`, `env` and `cwd` (`codex-mcp/src/agent_plugin_config.rs:46–57`). Adding timeout or exposure keys would invalidate the server.
+- With tool search, MCP tools start deferred (`core/src/mcp_tool_exposure.rs:158–162`). `enabled_tools` filters names. For manually configured servers, `omit_tools_from = ["code_mode", "deferred"]` requests direct exposure except under strict third-party Code Mode (`codex-mcp/src/tools.rs:85–115`, `core/src/tools/spec_plan.rs:342–354,388–441`). A second portable server would face the same restrictions.
+- Code Mode can yield a cell during a nested call. Codex defaults to 30 s, shorter than a full wait (`core/src/config/mod.rs:1314`, `core/src/tools/code_mode/mod.rs:151–173`, `code-mode-protocol/src/description.rs:38–39,58–63`). The skill requests a 60 s yield and tells Codex how to resume that cell if needed.
+
+</details>
 
 ## Does it save?
 
@@ -198,7 +216,7 @@ Measured on 2026-11-02 with Claude Code 2.1.316 on Sonnet 5.5 as coordinator, in
 - **Not verified live:** that `taskkill /T` on `wsl.exe` ends every Linux process an agent started inside WSL; and OpenCode's permission rules against a real OpenCode 1.x.
 - Long tasks hold one lease for their whole timeout plus two minutes, rather than renewing it.
 - A coordinator inside a packaged app, such as the Claude desktop app, may not see agents installed elsewhere. The plugin uses the paths AI Meter describes and installs nothing.
-- **Not verified yet:** a task started by Codex's own model (its usage limit was reached during the check); Claude Code and Codex running natively on Windows (neither CLI is installed on the test PC; the MCP server itself was checked natively on Windows); the interactive screens.
+- **Not verified yet:** Claude Code and Codex running natively on Windows (neither CLI is installed on the test PC; the MCP server itself was checked natively on Windows); the interactive screens.
 
 ## Development
 

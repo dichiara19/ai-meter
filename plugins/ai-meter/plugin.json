@@ -20,6 +20,7 @@
   ],
   "extensions": {
     "com.openai": {
+      "hooks": "./hooks/codex.json",
       "interface": {
         "displayName": "AI Meter delegation",
         "shortDescription": "Hand tasks to coding agents on free models",

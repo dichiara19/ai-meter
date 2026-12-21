@@ -1,15 +1,15 @@
 #!/usr/bin/env node
 // The plugin's MCP server, used by both coordinators: Claude Code starts it from .mcp.json, Codex from mcp.json.
-// It speaks newline-delimited JSON-RPC on stdio, with no dependencies. Tools return at once: a delegated task runs as
-// a background job (lib/jobs.mjs), which the coordinator follows with delegate_status and delegate_result.
+// It speaks newline-delimited JSON-RPC on stdio, with no dependencies. A delegated task runs as a background job
+// (lib/jobs.mjs). The coordinator follows next until it receives the report.
 //
 // The server may run in the plugin's folder (Codex) or the project's (Claude Code), so every tool that works on files
 // takes the folder explicitly.
 //
 // The coordinator is never asked to poll (the design follows T3 Code's delegate_task, docs/plans/t3-style-delegation.md):
 // a report of a job still running carries next, what to do instead, and wait_command, a command that ends when the job
-// does and prints its report, for coordinators that wake when a background command ends. Each server is one
-// coordinator's session: the jobs it started carry its session id, and every answer lists those that ended and whose
+// does and prints its report, for coordinators that wake when a background command ends. Each Codex thread or other server process
+// has its own session: the jobs it started carry its session id, and every answer lists those that ended and whose
 // report the coordinator has not read yet (ended_jobs). A report of an ended job counts as read.
 
 import { randomUUID } from "node:crypto";
@@ -21,10 +21,10 @@ import { coordinatorOf } from "./lib/plan.mjs";
 import * as report from "./lib/report.mjs";
 import { VERSION } from "./lib/version.mjs";
 
-const MAXIMUM_WAIT_SECONDS = 50;   // Codex gives an MCP call 60 s by default.
+const MAXIMUM_WAIT_SECONDS = 50;   // Fits even a client with a 60 s tool timeout.
 const REQUEST_LIMIT_CHARACTERS = 1024 * 1024;   // A task is text; a longer line is refused, and the server goes on.
 let client = "unknown";
-const session = randomUUID();
+const serverSession = randomUUID();
 const cli = join(dirname(fileURLToPath(import.meta.url)), "delegate.mjs");
 
 const text = (description) => ({ type: "string", description });
@@ -55,7 +55,7 @@ const TOOLS = [
     name: "delegate",
     description:
       "Hand a self-contained task to a coding agent on a free model (or, with allow_plan, on one of the user's subscription plans), chosen with AI Meter: the first candidate in AI Meter's order " +
-      "whose agent can be started here and whose pool has room. Returns a job id at once; follow it with delegate_result. " +
+      "whose agent can be started here and whose pool has room. Returns a job id at once. Follow next while the job runs. " +
       "The workspace must be in a Git repository. read_only (default) gives the agent reading tools only, on a copy of the " +
       "files Git tracks or would track, without .env and other files whose names suggest secrets. modify runs it in a new " +
       "Git worktree on its own branch, made from the last commit; nothing is merged. The task and every file the agent " +
@@ -125,8 +125,12 @@ const quoted = (word) => "'" + String(word).replace(/'/g, "'\\''") + "'";
  * by T3 Code's adapter, does Antigravity CLI. Other clients have no wake this server can use, so they wait in bounded
  * calls once they have nothing else to do.
  */
-function nextFor(job) {
+function nextFor(job, running = [job]) {
   const name = client.toLowerCase();
+  if (name.includes("codex")) {
+    const ids = JSON.stringify(running.map((item) => item.id));
+    return `Continue other work, then before ending this turn call delegate_wait with job_ids ${ids} plus any other pending ids (default 50 s). Follow next on timeout. In Code Mode use yield_time_ms 60000 and resume a yielded cell with wait. Do not poll, sleep or background wait_command. Codex will not wake an idle turn.`;
+  }
   if (name.startsWith("claude") || name.includes("antigravity") || name.includes("agy")) {
     return "Run wait_command as a background command (Claude Code: Bash with run_in_background). It ends when the job does and prints its report, which wakes you. Then continue other work or end your turn. Do not call delegate_result or delegate_wait in a loop, and do not sleep.";
   }
@@ -143,7 +147,7 @@ function reportOf(job) {
   return { ...result, next: nextFor(job), wait_command: [process.execPath, cli, "wait", job.id].map(quoted).join(" ") };
 }
 
-async function call(name, args) {
+async function call(name, args, session) {
   const wait = seconds(args.wait_seconds);
   switch (name) {
     case "delegate": {
@@ -160,7 +164,7 @@ async function call(name, args) {
       return {
         ended: found.filter(jobs.hasEnded).map(reportOf),
         running: running.map(report.brief),
-        ...(running.length ? { next: nextFor(running[0]) } : {}),
+        ...(running.length ? { next: nextFor(running[0], running) } : {}),
       };
     }
     case "delegate_status":
@@ -181,7 +185,7 @@ async function call(name, args) {
  * Every answer lists this session's jobs that ended and whose report the coordinator has not read, apart from those
  * the answer itself reports, so that an end is seen at the next call of any tool even without a wake.
  */
-function withEndedJobs(result) {
+function withEndedJobs(result, session) {
   const shown = new Set([result.job_id, ...(result.ended || []), ...(result.jobs || [])].map((r) => r?.job_id ?? r).filter(Boolean));
   const ended = jobs.undelivered(session).filter((job) => !shown.has(job.id));
   if (!ended.length) return result;
@@ -204,7 +208,11 @@ async function handle(message) {
       return { tools: TOOLS };
     case "tools/call":
       try {
-        const result = withEndedJobs(await call(params.name, params.arguments || {}));
+        // Codex can share one server across threads. The root thread id is also the Stop hook's session_id.
+        const thread = params._meta?.threadId;
+        const session = client.toLowerCase().includes("codex") && typeof thread === "string" && thread
+          ? "codex:" + thread : serverSession;
+        const result = withEndedJobs(await call(params.name, params.arguments || {}, session), session);
         return { content: [{ type: "text", text: JSON.stringify(result, null, 2) }], structuredContent: result };
       } catch (error) {
         return { content: [{ type: "text", text: error.message }], isError: true };
