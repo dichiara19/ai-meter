@@ -85,7 +85,7 @@ function onlyManaged(args) {
 }
 
 // Plan agents (ADR 0003): AI Meter describes them with a clean environment, a sign-in check and the plan's billing.
-const PLAN_AGENTS = ["claude", "codex"];
+const PLAN_AGENTS = ["claude", "codex", "antigravity"];
 const PLAN_WINDOWS = [{ window: "5h", remaining_percent: 60, reserve_percent: 40, resets_at: "2026-11-02T15:00:00+01:00" }];
 
 function planDispatch(args) {
@@ -96,7 +96,9 @@ function planDispatch(args) {
     environment: { FAKE_AGENT_MODE: args.mode, ...(scenario.env_file ? { FAKE_ENV_FILE: scenario.env_file } : {}), ...(scenario.plan_environment || {}) },
     sign_in_check: args.runtime === "claude"
       ? { program: process.execPath, arguments: [agent, "signin", "claude", signIn], json_field: "authMethod", expect: "claude.ai" }
-      : { program: process.execPath, arguments: [agent, "signin", "codex", signIn], text: "Logged in using ChatGPT" },
+      : args.runtime === "antigravity"
+        ? { program: process.execPath, arguments: [agent, "signin", "antigravity", signIn], text: "(Google OAuth)" }
+        : { program: process.execPath, arguments: [agent, "signin", "codex", signIn], text: "Logged in using ChatGPT" },
   };
 }
 

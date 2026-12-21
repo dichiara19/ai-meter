@@ -18,6 +18,7 @@ const here = dirname(fileURLToPath(import.meta.url));
 const agent = join(here, "fixtures", "fake-agent.mjs");
 const codex = { service: "openai", model: "gpt-a", runtime: { name: "codex", where: "wsl" }, pool: "openai:plan", billing: "included_in_plan" };
 const claude = { service: "claude", model: "sonnet", runtime: { name: "claude", where: "wsl" }, pool: "claude:plan", billing: "included_in_plan" };
+const antigravity = { service: "antigravity", model: "gemini-4-hydrogen-low", runtime: { name: "antigravity", where: "wsl" }, pool: "antigravity:plan", billing: "included_in_plan" };
 
 function setUp(scenario) {
   const folder = mkdtempSync(join(tmpdir(), "ai-meter-plan-"));
@@ -216,4 +217,59 @@ test("delegate_candidates keeps a plan candidate's billing and windows", () => {
   assert.deepEqual(found.candidates[0].plan, { windows: [{ window: "5h" }], binding_window: "5h", expiring: true });
   assert.equal(found.excluded[0].models, undefined);
   assert.deepEqual(found.excluded[1].models, ["opus"], "a plan below its reserve comes back at a reset: its models are named");
+});
+
+test("Antigravity CLI's recorded run gives the answer, requests, tokens and tool activity", () => {
+  const { summary } = replay("antigravity");
+  assert.equal(summary.outcome, "completed");
+  assert.equal(summary.answer, "Plan delegation probe");
+  assert.equal(summary.requests, 2, "two distinct agent_response steps");
+  assert.equal(summary.input_tokens, 34977 + 30325, "input plus cache_read tokens");
+  assert.equal(summary.output_tokens, 177, "thinking_tokens is already part of output_tokens");
+  assert.equal(summary.paid_request, false);
+  assert.equal(summary.cost, 0);
+  assert.deepEqual(summary.activity.calls.map((c) => [c.tool, c.args]), [["read", "{folder}/hello.txt"]]);
+
+  const tools = replay("antigravity", 0, (events) => [
+    events[0],
+    { event: "step_update", step_update: { step_index: 1, state: "DONE", step_type: "tool", tool_name: "write_to_file", tool_info: { name: "write_to_file", parameters: { Path: "/tmp/worktrees/job1/a.js" }, output: "ok" } } },
+    { event: "step_update", step_update: { step_index: 2, state: "DONE", step_type: "tool", tool_name: "run_command", tool_info: { name: "run_command", parameters: { CommandLine: "node --test" }, output: "Command exited with code 0.\npass 1" } } },
+    { event: "step_update", step_update: { step_index: 3, state: "DONE", step_type: "tool", tool_name: "run_command", tool_info: { name: "run_command", parameters: { CommandLine: "false" }, output: "Command exited with code 1." } } },
+    { event: "step_update", step_update: { step_index: 4, state: "DONE", step_type: "tool", tool_name: "edit_file", tool_info: { name: "edit_file", parameters: { Path: "/tmp/worktrees/job1/b.js" }, error: { type: "NOT_FOUND", message: "missing" } } } },
+    events.at(-1),
+  ]);
+  assert.deepEqual(tools.summary.activity.files_written, ["a.js"]);
+  assert.deepEqual(tools.summary.activity.commands.map((c) => [c.command, c.ok, c.exit_code]), [["node --test", true, 0], ["false", false, 1]]);
+  assert.equal(tools.summary.activity.failed_calls, 2);
+
+  const failed = replay("antigravity", 3, (events) => [events[0], { event: "result", result: { status: "ERROR", response: "", error: "RESOURCE_EXHAUSTED: Model quota limit reached" } }]);
+  assert.equal(failed.summary.outcome, "failed");
+  assert.equal(failed.summary.rate_limited, 1);
+  assert.equal(replay("antigravity", 0, (events) => [events[0], { event: "result", result: { status: "CANCELED", response: "" } }]).summary.outcome, "cancelled");
+  assert.match(replay("antigravity", 0, (events) => events.slice(0, 3)).summary.error, /without its result event/);
+});
+
+test("a plan task runs Antigravity CLI with Google OAuth check and skips an API-key sign-in", async () => {
+  const { workspace, calls, agentEnvironment } = setUp({ candidates: [antigravity] });
+  process.env.GEMINI_API_KEY = "AIza-must-not-reach";
+  process.env.AGY_ADC_AUTH = "1";
+  let job;
+  try {
+    job = await jobs.wait(jobs.start({ task: "first line?", workspace, client: "claude-code", allow_plan: true }).id, 20);
+  } finally {
+    delete process.env.GEMINI_API_KEY;
+    delete process.env.AGY_ADC_AUTH;
+  }
+  assert.equal(job.status, "completed", job.error);
+  assert.equal(job.summary.answer, "Plan delegation probe");
+  const env = agentEnvironment();
+  assert.equal(env.GEMINI_API_KEY, undefined);
+  assert.equal(env.AGY_ADC_AUTH, undefined);
+  assert.equal(calls().find((c) => c.tool === "release_capacity").arguments.requests, 2);
+
+  const onKey = setUp({ candidates: [antigravity], sign_in: { antigravity: "apikey" } });
+  const skipped = await jobs.wait(jobs.start({ task: "x", workspace: onKey.workspace, client: "claude-code", allow_plan: true }).id, 20);
+  assert.equal(skipped.status, "failed");
+  assert.match(skipped.skipped[0].reason, /\(Google OAuth\)/);
+  assert.equal(onKey.agentStarted(), false);
 });
