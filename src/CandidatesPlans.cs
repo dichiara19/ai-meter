@@ -5,7 +5,8 @@ using System.Linq;
 namespace AIMeter
 {
     /// <summary>
-    /// Candidates on subscription plans (ADR 0003): Claude Code on the Claude plan and Codex on the ChatGPT plan, drawing
+    /// Candidates on subscription plans (ADR 0003): Claude Code on the Claude plan, Codex on the ChatGPT plan and
+    /// Antigravity CLI on a Google AI plan, drawing
     /// on room the plan's windows already pay for. They are offered only when the request asks for them (include_plan),
     /// the user allowed that plan in Settings, the coordinator said which service it runs on and it is another one, and
     /// a fresh reading shows the plan signed in, with no paid usage beyond it and room above the user's reserve in every
@@ -26,8 +27,11 @@ namespace AIMeter
         /// <summary>The kind of cost of a plan candidate, as list_candidates reports it.</summary>
         public const string IncludedInPlan = "included_in_plan";
 
-        /// <summary>The sign-in methods that show a plan: Claude's usage endpoint ("plan"), Codex's account/read ("chatgpt").</summary>
-        private static readonly string[] PlanSignIns = { "plan", "chatgpt" };
+        /// <summary>
+        /// The sign-in methods that show a plan: Claude's usage endpoint ("plan"), Codex's account/read ("chatgpt"),
+        /// Antigravity's loadCodeAssist showing a consumer Google AI plan ("google_ai").
+        /// </summary>
+        private static readonly string[] PlanSignIns = { "plan", "chatgpt", AntigravityProvider.GoogleAiSignIn };
 
         /// <summary>The pool of a plan's delegated tasks: one task at a time per plan.</summary>
         public static string PlanPool(string service) { return service + ":plan"; }
@@ -133,8 +137,14 @@ namespace AIMeter
         /// older than PlanReadingMaxAge (plan_usage_unknown), does not show a plan sign-in (plan_sign_in_not_confirmed),
         /// paid usage beyond the plan is on (plan_extra_usage_on for Claude, plan_credits_on for Codex), or a window is at
         /// or below the user's reserve (plan_reserve, until that window resets). The windows are the 5-hour one, the
-        /// weekly one, and those of the model when the plan has them; the tightest above its reserve binds. One task at a
-        /// time per plan, and the pool's leases and rate limits apply as for free pools.
+        /// weekly one, and those of the model when the plan has them; the tightest above its reserve binds. A reading
+        /// with independent quota groups (Usage.QuotaGroups, Antigravity) gives a model only its own group's windows, and
+        /// a model no group covers has no known room. One task at a time per plan, and the pool's leases and rate limits
+        /// apply as for free pools.
+        ///
+        /// Antigravity's AI credits cannot be checked here: its reading names the credit type a plan may use, not a
+        /// balance, and whether overage is on is a setting of the CLI, not of the account. Its dispatch turns them off
+        /// for every task (useG1Credits false in --settings), as Codex's forced_login_method keeps out an API key.
         /// </summary>
         internal static PoolRoom PlanRoomOf(ProviderState provider, string service, string model, IDictionary<string, int> reserves, DateTime now,
             LeaseBook leases, out PlanRoom plan)
@@ -151,15 +161,16 @@ namespace AIMeter
             foreach (var w in u.Windows.Where(x => x.HasPercent && x.Spent == null && !x.Hidden))
             {
                 bool own = w.Short == UsageWindow.ShortFiveHours || w.Short == UsageWindow.ShortWeek;
-                if (!own && !(w.Short == "m" && ForModel(w.Suffix, model))) continue;
+                if (u.QuotaGroups ? !InGroup(w.Suffix, model) : !own && !(w.Short == "m" && ForModel(w.Suffix, model))) continue;
                 var length = w.Length;
                 string kind = w.Short == UsageWindow.ShortFiveHours || (length.HasValue && length.Value <= TimeSpan.FromHours(5)) ? UsageWindow.ShortFiveHours : UsageWindow.ShortWeek;
                 plan.Windows.Add(new PlanWindow
                 {
-                    Window = kind, Model = own ? null : w.Suffix, RemainingPercent = w.Remaining, ReservePercent = ReserveOf(reserves, service, kind), ResetsAt = w.ResetsAt,
+                    Window = kind, Model = own && !u.QuotaGroups ? null : w.Suffix, RemainingPercent = w.Remaining, ReservePercent = ReserveOf(reserves, service, kind), ResetsAt = w.ResetsAt,
                 });
             }
-            if (!plan.Windows.Any(w => w.Model == null)) return Block(room, "plan_usage_unknown");
+            // A plan-wide window must be known; with quota groups, a window of the model's own group.
+            if (u.QuotaGroups ? plan.Windows.Count == 0 : !plan.Windows.Any(w => w.Model == null)) return Block(room, "plan_usage_unknown");
 
             var below = plan.Windows.Where(w => w.RemainingPercent <= w.ReservePercent).ToList();
             if (below.Count > 0)
@@ -195,6 +206,17 @@ namespace AIMeter
             if (string.IsNullOrEmpty(suffix) || string.IsNullOrEmpty(model)) return false;
             string s = suffix.Replace(' ', '-').ToLowerInvariant(), m = model.ToLowerInvariant();
             return s.Contains(m) || m.Contains(s);
+        }
+
+        /// <summary>
+        /// Whether a quota group covers a model, by the model families it names: "Gemini" covers gemini-… models,
+        /// "Claude + GPT" claude-… and gpt-… ones. A group that names none of the model's family leaves it out.
+        /// </summary>
+        internal static bool InGroup(string group, string model)
+        {
+            if (string.IsNullOrEmpty(group) || string.IsNullOrEmpty(model)) return false;
+            string m = model.ToLowerInvariant();
+            return group.Split('+').Select(f => f.Trim().Replace(' ', '-').ToLowerInvariant()).Any(f => f.Length > 0 && m.StartsWith(f, StringComparison.Ordinal));
         }
 
         /// <summary>

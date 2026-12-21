@@ -93,12 +93,12 @@ namespace AIMeter
                     "Os modelos aparecem quando um serviço com modelos gratuitos está ativado e a sua lista foi lida" },
 
             // Subscription plans.
-            new[] { "Delegated tasks can also run in Claude Code or Codex on the subscription, when the app requests it. A plan is skipped while extra usage or credits are active, and once a window reaches its reserve.",
-                    "Le attività delegate possono essere eseguite anche in Claude Code o Codex con l’abbonamento, quando l’app lo richiede. Un piano viene saltato mentre l’uso extra o i crediti sono attivi e quando una finestra raggiunge la riserva.",
-                    "Las tareas delegadas también pueden ejecutarse en Claude Code o Codex con la suscripción, cuando la app lo solicita. Un plan se omite mientras el uso extra o los créditos están activos y cuando una ventana alcanza su reserva.",
-                    "Les tâches déléguées peuvent aussi s’exécuter dans Claude Code ou Codex avec l’abonnement, lorsque l’app le demande. Un forfait est ignoré tant que l’usage supplémentaire ou les crédits sont actifs et dès qu’une fenêtre atteint sa réserve.",
-                    "Delegierte Aufgaben können auch in Claude Code oder Codex über das Abonnement laufen, wenn die App es anfordert. Ein Plan wird übersprungen, solange Zusatznutzung oder Guthaben aktiv sind und sobald ein Fenster seine Reserve erreicht.",
-                    "As tarefas delegadas também podem ser executadas no Claude Code ou no Codex com a assinatura, quando o app solicita. Um plano é ignorado enquanto o uso extra ou os créditos estão ativos e quando uma janela atinge a reserva." },
+            new[] { "Delegated tasks can also run in Claude Code, Codex or Antigravity CLI on the subscription, when the app requests it. A plan is skipped while extra usage or credits are active, and once a window reaches its reserve.",
+                    "Le attività delegate possono essere eseguite anche in Claude Code, Codex o Antigravity CLI con l’abbonamento, quando l’app lo richiede. Un piano viene saltato mentre l’uso extra o i crediti sono attivi e quando una finestra raggiunge la riserva.",
+                    "Las tareas delegadas también pueden ejecutarse en Claude Code, Codex o Antigravity CLI con la suscripción, cuando la app lo solicita. Un plan se omite mientras el uso extra o los créditos están activos y cuando una ventana alcanza su reserva.",
+                    "Les tâches déléguées peuvent aussi s’exécuter dans Claude Code, Codex ou Antigravity CLI avec l’abonnement, lorsque l’app le demande. Un forfait est ignoré tant que l’usage supplémentaire ou les crédits sont actifs et dès qu’une fenêtre atteint sa réserve.",
+                    "Delegierte Aufgaben können auch in Claude Code, Codex oder Antigravity CLI über das Abonnement laufen, wenn die App es anfordert. Ein Plan wird übersprungen, solange Zusatznutzung oder Guthaben aktiv sind und sobald ein Fenster seine Reserve erreicht.",
+                    "As tarefas delegadas também podem ser executadas no Claude Code, no Codex ou no Antigravity CLI com a assinatura, quando o app solicita. Um plano é ignorado enquanto o uso extra ou os créditos estão ativos e quando uma janela atinge a reserva." },
             new[] { "Tasks run in {0}, signed in with your account",
                     "Le attività vengono eseguite in {0}, con l’accesso del tuo account",
                     "Las tareas se ejecutan en {0}, con la sesión de tu cuenta",

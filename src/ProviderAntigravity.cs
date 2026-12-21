@@ -28,7 +28,7 @@ namespace AIMeter
 
         private readonly Settings S;
         private Usage live;
-        private string plan, project;
+        private string plan, project, signIn;
         private DateTime fetchedAt = DateTime.MinValue, refreshedAt = DateTime.MinValue;
         private bool needsLogin;
 
@@ -163,6 +163,7 @@ namespace AIMeter
                     var load = Post(Hosts[1], "loadCodeAssist", token, "{\"metadata\":{\"ideType\":\"ANTIGRAVITY\",\"platform\":\"PLATFORM_UNSPECIFIED\",\"pluginType\":\"GEMINI\"}}");
                     var tier = Json.Obj(load, "paidTier") ?? Json.Obj(load, "currentTier");
                     plan = PlanName(Json.Str(tier, "id"), Json.Str(tier, "name"));
+                    signIn = SignInOf(load);
                     project = Json.Str(load, "cloudaicompanionProject") ?? "";
                 }
                 string body = "{\"project\":" + Json.Serialize(project) + "}";
@@ -170,7 +171,9 @@ namespace AIMeter
                 {
                     var d = Post(host, "retrieveUserQuotaSummary", token, body);
                     var u = Parse(d);
-                    if (u != null) return u;
+                    if (u == null) continue;
+                    u.SignIn = signIn;
+                    return u;
                 }
                 return null;
             }
@@ -234,7 +237,8 @@ namespace AIMeter
         {
             var groups = d != null && d.ContainsKey("groups") ? d["groups"] as object[] : null;
             if (groups == null) return null;
-            var u = new Usage { Source = "live", At = DateTime.Now };
+            // The groups are separate quotas: plan delegation matches a model to its group by Suffix (Candidates.PlanRoomOf).
+            var u = new Usage { Source = "live", At = DateTime.Now, QuotaGroups = true };
             foreach (var g in groups.OfType<Dictionary<string, object>>())
             {
                 string name = GroupName(Json.Str(g, "displayName"));
@@ -272,6 +276,26 @@ namespace AIMeter
             if (string.IsNullOrEmpty(name)) return null;
             name = Regex.Replace(name, @"\s+models?$", "", RegexOptions.IgnoreCase);
             return Regex.Replace(name, @"\s+and\s+", " + ", RegexOptions.IgnoreCase).Trim();
+        }
+
+        /// <summary>The Usage.SignIn of a consumer Google AI plan reached through Antigravity CLI's Google OAuth sign-in.</summary>
+        internal const string GoogleAiSignIn = "google_ai";
+
+        /// <summary>
+        /// GoogleAiSignIn when loadCodeAssist, which AI Meter already calls once per run, shows a consumer Google AI
+        /// subscription: a paidTier whose id is a Google One AI tier ("g1-pro-tier", "g1-ultra-tier"), on an account
+        /// neither Google Cloud nor Workspace manages and without a project of the user's own. Null otherwise, also
+        /// for the free tier and for a failed call: anything unknown leaves the plan unconfirmed. The request itself
+        /// carries Antigravity CLI's own OAuth token (Token reads nothing else), so neither a Gemini API key nor ADC
+        /// can be behind it. Only these flags are read; the account's email in the same answer is not kept.
+        /// </summary>
+        internal static string SignInOf(Dictionary<string, object> load)
+        {
+            var tier = Json.Obj(load, "paidTier");
+            string id = Json.Str(tier, "id");
+            if (id == null || !id.StartsWith("g1-", StringComparison.Ordinal)) return null;
+            if (Json.Bool(load, "gcpManaged") || Json.Bool(load, "isWorkspaceUser") || Json.Bool(tier, "usesGcpTos") || Json.Bool(tier, "userDefinedCloudaicompanionProject")) return null;
+            return GoogleAiSignIn;
         }
 
         private static string PlanName(string id, string name)

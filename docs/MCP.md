@@ -162,7 +162,7 @@ Each model from `list_free_models` says how its price is known and what limits a
 - `cost_policy`: `free_only` (default) admits only models whose list states a zero price. `free_or_unconfirmed` also admits models whose price the service does not state, such as NVIDIA and Gemini models;
 - `include_free_tier`: also admit free-tier models, which are priced but free within a daily allocation ([Free tiers](#free-tiers-cloudflare-workers-ai)). Off by default, whatever the `cost_policy`;
 - `from`: where the caller runs, `windows` or `wsl`. For the same model, an agent in that place comes first ([Order](#order));
-- `include_plan`: also admit Claude Code and Codex on the user's subscription plans, never pay-as-you-go ([Subscription plans](#subscription-plans)). Off by default, whatever the `cost_policy`;
+- `include_plan`: also admit Claude Code, Codex and Antigravity CLI on the user's subscription plans, never pay-as-you-go ([Subscription plans](#subscription-plans)). Off by default, whatever the `cost_policy`;
 - `coordinator`: the service the caller itself runs on (`claude`, `openai`…). A plan on that service is never offered;
 - `refresh` and `max_age_seconds`, as in the other tools.
 
@@ -259,7 +259,7 @@ A local candidate has `service` set to the agent's provider id (`qwen4-locale`),
 
 ### Subscription plans
 
-Many users also pay for a Claude or ChatGPT plan, whose 5-hour and weekly windows often reset with room left. With `include_plan`, `list_candidates` also offers that room: **Claude Code on the Claude plan** and **Codex on the ChatGPT plan** (service `openai`), each with its own sign-in ([ADR 0003](adr/0003-delegation-on-subscription-plans.md)). A task on a plan never draws on pay-as-you-go billing.
+Many users also pay for a Claude or ChatGPT plan, whose 5-hour and weekly windows often reset with room left. With `include_plan`, `list_candidates` also offers that room: **Claude Code on the Claude plan**, **Codex on the ChatGPT plan** (service `openai`) and **Antigravity CLI on a Google AI plan** (service `antigravity`), each with its own sign-in ([ADR 0003](adr/0003-delegation-on-subscription-plans.md)). A task on a plan never draws on pay-as-you-go billing.
 
 **When a plan is offered.** All of these must hold, and each failure is an `excluded` reason:
 
@@ -270,15 +270,17 @@ Many users also pay for a Claude or ChatGPT plan, whose 5-hour and weekly window
 | `coordinator_unknown` | The request did not say which service the coordinator runs on, so its own plan could not be left out |
 | `same_plan_as_coordinator` | The coordinator runs on this plan: a task there would save nothing. AI Meter cannot tell two accounts of one service apart, and does not try |
 | `plan_usage_unknown` | No reading of the plan's windows, or one older than 15 minutes: room is never assumed |
-| `plan_sign_in_not_confirmed` | The reading does not show a plan sign-in: Claude's usage endpoint, or `chatgpt` in Codex's `account/read` (an API key, or a reading from logs, does not count) |
+| `plan_sign_in_not_confirmed` | The reading does not show a plan sign-in: Claude's usage endpoint, `chatgpt` in Codex's `account/read`, or, for Antigravity, a consumer Google AI subscription (`paidTier` `g1-…`, on an account neither Google Cloud nor Workspace manages) in the `loadCodeAssist` answer to Antigravity CLI's own Google OAuth sign-in (an API key, ADC, the free tier, or a reading from logs, does not count) |
 | `plan_extra_usage_on` | Claude's extra usage is on: past the plan's limits it bills. Turn it off on claude.ai to delegate |
 | `plan_credits_on` | Codex has credits (a balance, or unlimited): past the plan's limits it spends them |
 | `plan_reserve` | A window is at or below the share the user keeps (by default 40% of the 5-hour window, 25% of the weekly one); `until` is when it resets |
 | `plan_models_unknown` | Codex's model list (`~/.codex/models_cache.json`) could not be read |
 
-The windows are the 5-hour one, the weekly one, and the weekly one of the model when the plan has it (Claude's "Opus" window binds Opus only). A plan takes one task at a time (pool `<service>:plan`), and its leases and rate limits count as for free pools.
+The windows are the 5-hour one, the weekly one, and the weekly one of the model when the plan has it (Claude's "Opus" window binds Opus only). Antigravity's quota groups are independent: a model draws only on its own group's 5-hour and weekly windows (`gemini-…` on "Gemini", `claude-…` and `gpt-…` on "Claude + GPT"), each with the user's reserve, so a used-up group never blocks the other; a model no group names is `plan_usage_unknown`. Its windows are named with the group (`7d Gemini`). A plan takes one task at a time (pool `<service>:plan`), and its leases and rate limits count as for free pools.
 
-**Models.** Claude Code offers `sonnet`, `opus`, `fable` and `haiku`, in that order (its definition's list); Codex the models its own cache lists for people to pick, in Codex's order. Plan models must meet the task's `tools`, `min_context` and `min_output_tokens` like free ones, with the same reasons, and a limit nobody states fails a stated need (`context_unknown`, `output_unknown`). The stated limits: Codex's cache gives each model's context window; Claude Code's definition gives `sonnet`'s context (1,000,000) and reply size (128,000), as Claude Code itself reported them on 2026-11-12, and nothing for the other aliases.
+**Models.** Claude Code offers `sonnet`, `opus`, `fable` and `haiku`, in that order (its definition's list); Codex the models its own cache lists for people to pick, in Codex's order. Plan models must meet the task's `tools`, `min_context` and `min_output_tokens` like free ones, with the same reasons, and a limit nobody states fails a stated need (`context_unknown`, `output_unknown`). The stated limits: Codex's cache gives each model's context window; Claude Code's definition gives `sonnet`'s context (1,000,000) and reply size (128,000), as Claude Code itself reported them on 2026-11-12, and nothing for the other aliases. Antigravity CLI offers the Gemini models its definition lists, in that order, with no stated limits.
+
+**What AI Meter cannot see for Antigravity.** Its reading names the AI credit type a Google AI plan may use, not a balance, and whether credits pay for overage is a setting of the CLI, not of the account; AI Meter therefore never reports `plan_credits_on` for it. The guard is the dispatch, which starts every task with `useG1Credits` off, no model provider and no Google Cloud project in `--settings`, plus the sign-in check (`agy login --status` must say `(Google OAuth)`). The plan sign-in is read once per run of AI Meter, and the reading is of the account whose sign-in AI Meter finds (Windows first, then WSL): it cannot tell that a task's agent is signed in to the same account. Both groups share one pool, so the plan takes one task at a time.
 
 **Order.** Free candidates come first and plans are the fallback. A plan whose room is about to be lost (a 5-hour window resetting within the hour, or a weekly one within a day, with room above the reserve) comes before other plans, after every free candidate ([ADR 0007](adr/0007-delegation-without-polling.md) decision 5, which changed this order on 2026-12-21). Among a plan's candidates its own model order holds. `rank.plan` is `expiring` or `fallback`, and `rank.why` says which.
 

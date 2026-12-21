@@ -142,10 +142,16 @@ namespace AIMeter
         public bool CreditsAvailable;
         /// <summary>
         /// How the account behind these windows is signed in, from a reading that also states paid usage beyond the
-        /// plan: "plan" for Claude's usage endpoint, "chatgpt" or "apikey" for Codex's account/read; null when the
-        /// reading does not say (logs, the Claude app's cache). Plan delegation needs it (Candidates.PlanRoom).
+        /// plan: "plan" for Claude's usage endpoint, "chatgpt" or "apikey" for Codex's account/read, "google_ai" for a
+        /// consumer Google AI plan behind Antigravity CLI's Google OAuth sign-in (AntigravityProvider.SignInOf); null
+        /// when the reading does not say (logs, the Claude app's cache). Plan delegation needs it (Candidates.PlanRoom).
         /// </summary>
         public string SignIn;
+        /// <summary>
+        /// Every window belongs to an independent quota group named by its Suffix (Antigravity's "Gemini" and
+        /// "Claude + GPT"): a model draws only on its own group's windows, and Short says nothing about which group.
+        /// </summary>
+        public bool QuotaGroups;
         /// <summary>Today's, this week's and this month's spending in the active language.</summary>
         public Func<string> SpendNote;
         /// <summary>Today's models used through this service, as reported by OpenCode, Pi, Kilo and Hermes.</summary>
@@ -153,7 +159,7 @@ namespace AIMeter
         /// <summary>Copy usage with additional windows, preserving the original provider response.</summary>
         public Usage With(IEnumerable<UsageWindow> extra)
         {
-            var u = new Usage { Source = Source, At = At, Identity = Identity, Breakdown = Breakdown, CreditsNote = CreditsNote, ExtraActive = ExtraActive, CreditsAvailable = CreditsAvailable, SignIn = SignIn, SpendNote = SpendNote, TodayModels = TodayModels };
+            var u = new Usage { Source = Source, At = At, Identity = Identity, Breakdown = Breakdown, CreditsNote = CreditsNote, ExtraActive = ExtraActive, CreditsAvailable = CreditsAvailable, SignIn = SignIn, QuotaGroups = QuotaGroups, SpendNote = SpendNote, TodayModels = TodayModels };
             u.Windows.AddRange(Windows);
             u.Windows.AddRange(extra);
             return u;
@@ -180,7 +186,7 @@ namespace AIMeter
         /// <summary>Return the same data marked as cached.</summary>
         public Usage AsCache()
         {
-            return new Usage { Windows = Windows, Idle = Idle, Source = "cache", At = At, Identity = Identity, Breakdown = Breakdown, CreditsNote = CreditsNote, ExtraActive = ExtraActive, CreditsAvailable = CreditsAvailable, SignIn = SignIn, SpendNote = SpendNote, TodayModels = TodayModels };
+            return new Usage { Windows = Windows, Idle = Idle, Source = "cache", At = At, Identity = Identity, Breakdown = Breakdown, CreditsNote = CreditsNote, ExtraActive = ExtraActive, CreditsAvailable = CreditsAvailable, SignIn = SignIn, QuotaGroups = QuotaGroups, SpendNote = SpendNote, TodayModels = TodayModels };
         }
     }
 

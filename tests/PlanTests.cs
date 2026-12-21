@@ -24,6 +24,99 @@ namespace AIMeter
             test("claim_capacity checks the plan again and names the windows it draws on", PlanClaim);
             test("A plan model must meet the task's context and reply size, and unknown limits fail a stated need", PlanNeeds);
             test("A dispatch refuses a model, workspace or distribution that could become an option or break a line, for every agent", UnsafeValues);
+            test("Antigravity CLI on a Google AI plan draws only on its model's quota group, after local and free models", AntigravityPlan);
+        }
+
+        /// <summary>loadCodeAssist as recorded for a Google AI Pro account, without its email and notices.</summary>
+        private const string ProLoad = "{ \"currentTier\": { \"id\": \"free-tier\", \"name\": \"Antigravity\" }, \"cloudaicompanionProject\": \"aicode-consumers\", " +
+            "\"gcpManaged\": false, \"paidTier\": { \"id\": \"g1-pro-tier\", \"name\": \"Google AI Pro\", " +
+            "\"availableCredits\": [ { \"creditType\": \"GOOGLE_ONE_AI\", \"minimumCreditAmountForUsage\": \"50\" } ] }, \"isWorkspaceUser\": false }";
+
+        /// <summary>
+        /// retrieveUserQuotaSummary in its recorded shape: the "Claude and GPT models" group first, its weekly limit used
+        /// up and its 5-hour one disabled, then "Gemini Models" with room and a 5-hour window resetting in 40 minutes.
+        /// </summary>
+        private static Dictionary<string, object> QuotaSummary(DateTime now)
+        {
+            Func<TimeSpan, string> at = t => now.ToUniversalTime().Add(t).ToString("yyyy-MM-ddTHH:mm:ssZ", System.Globalization.CultureInfo.InvariantCulture);
+            return Json.Parse("{ \"groups\": [ " +
+                "{ \"displayName\": \"Claude and GPT models\", \"buckets\": [ " +
+                "{ \"bucketId\": \"3p-weekly\", \"window\": \"weekly\", \"resetTime\": \"" + at(TimeSpan.FromHours(18)) + "\", \"remainingFraction\": 0 }, " +
+                "{ \"bucketId\": \"3p-5h\", \"window\": \"5h\", \"disabled\": true, \"remainingFraction\": 1 } ] }, " +
+                "{ \"displayName\": \"Gemini Models\", \"buckets\": [ " +
+                "{ \"bucketId\": \"gemini-weekly\", \"window\": \"weekly\", \"resetTime\": \"" + at(TimeSpan.FromDays(3)) + "\", \"remainingFraction\": 0.9149737 }, " +
+                "{ \"bucketId\": \"gemini-5h\", \"window\": \"5h\", \"resetTime\": \"" + at(TimeSpan.FromMinutes(40)) + "\", \"remainingFraction\": 0.8221337 } ] } ] }");
+        }
+
+        private static void AntigravityPlan()
+        {
+            NetworkBackoff.Clear();
+            var now = DateTime.Now;
+            Func<string, Usage> reading = load =>
+            {
+                var u = AntigravityProvider.Parse(QuotaSummary(now));
+                u.SignIn = AntigravityProvider.SignInOf(Json.Parse(load));
+                u.At = now.AddMinutes(-2);
+                return u;
+            };
+            Func<Usage, Snapshot> snapshot = u =>
+            {
+                var snap = Fixture(now);
+                snap.Providers.Add(new ProviderState { Id = "antigravity", Name = "Antigravity", Usage = u });
+                snap.Providers.Add(new ProviderState { Id = "local", Name = "Local models", Models = new List<LocalModel>(),
+                    LocalOffers = new List<LocalOffer> { new LocalOffer { Port = 8800, Where = "WSL", Server = "llama-swap", Model = "qwen4", Text = true, Context = 524288 } } });
+                return snap;
+            };
+            var scan = Scan();
+            var agy = Candidates.PlanAccess("antigravity", "antigravity", "wsl", "Test-1");
+            agy.Program = "/home/me/.local/bin/agy";
+            agy.Home = "/home/me";
+            scan.Access.Add(agy);
+            var local = Candidates.Access("qwen4-locale", "pi", "wsl", "local\npi\n/home/me");
+            local.Local = true;
+            local.Provider = "qwen4-locale";
+            local.Distro = "Test-1";
+            local.ModelsFile = Path.Combine(Settings.Folder, "pi-local-" + Guid.NewGuid().ToString("N") + ".json");
+            local.ModelsFormat = "pi-custom";
+            File.WriteAllText(local.ModelsFile, "{ \"providers\": { \"qwen4-locale\": { \"baseUrl\": \"http://127.0.0.1:8800/v1\", \"apiKey\": \"none\", " +
+                "\"models\": [ { \"id\": \"qwen4\", \"contextWindow\": 524288, \"maxTokens\": 32768 } ] } } }", new UTF8Encoding(false));
+            scan.Access.Add(local);
+            var asking = Asking("openai", "claude", "antigravity");
+
+            var pro = reading(ProLoad);
+            Assert(pro.SignIn == "google_ai" && pro.QuotaGroups, "A Google AI Pro reading through Antigravity CLI's sign-in did not confirm the plan.");
+            var s = Candidates.Select(snapshot(pro), scan, asking, now);
+            var gemini = new[] { "gemini-4-neon-high", "gemini-4-carbon-high", "gemini-4-hydrogen-medium", "gemini-4-hydrogen-low" };
+            Assert(Order(s).SequenceEqual(new[] { "qwen4-locale/qwen4@pi", "openrouter/z/large:free@pi" }.Concat(gemini.Select(m => "antigravity/" + m + "@antigravity"))
+                .Concat(new[] { "claude/sonnet@claude", "claude/opus@claude", "claude/fable@claude", "claude/haiku@claude" })),
+                "The order must be local, free, the expiring Gemini group, then the other plans: " + string.Join(", ", Order(s)));
+            var first = s.Chosen.First(c => c.Provider.Id == "antigravity");
+            Assert(Candidates.BillingOf(first) == "included_in_plan" && first.Pool == "antigravity:plan" && first.Plan.Expiring, "A Gemini plan candidate lacks its billing, pool or expiry.");
+            Assert(first.Plan.Windows.Count == 2 && first.Plan.Windows.All(w => w.Model == "Gemini") && first.Plan.Binding.Name == "5h Gemini",
+                "A Gemini model drew on another group's windows: " + string.Join(", ", first.Plan.Windows.Select(w => w.Name)));
+
+            // The used-up "Claude + GPT" group binds its own models only; a model no group covers has no known room.
+            PlanRoom plan;
+            var claudeRoom = Candidates.PlanRoomOf(snapshot(pro).Providers.First(p => p.Id == "antigravity"), "antigravity", "claude-sonnet-5-5", null, now, null, out plan);
+            Assert(claudeRoom.Blocking == "plan_reserve" && plan.Windows.Single().Name == "7d Claude + GPT", "The used-up Claude + GPT group did not block its own models.");
+            Assert(Candidates.PlanRoomOf(snapshot(pro).Providers.First(p => p.Id == "antigravity"), "antigravity", "argon-1", null, now, null, out plan).Blocking == "plan_usage_unknown",
+                "A model in no quota group was given room.");
+
+            // Without a confirmed consumer plan (no answer, the free tier, Cloud, Workspace, a project of one's own), no Gemini model is offered.
+            var unconfirmed = new[]
+            {
+                "{}",
+                "{ \"currentTier\": { \"id\": \"free-tier\" }, \"gcpManaged\": false }",
+                ProLoad.Replace("\"gcpManaged\": false", "\"gcpManaged\": true"),
+                ProLoad.Replace("\"isWorkspaceUser\": false", "\"isWorkspaceUser\": true"),
+                "{ \"paidTier\": { \"id\": \"standard-tier\", \"usesGcpTos\": true, \"userDefinedCloudaicompanionProject\": true } }",
+            };
+            foreach (var load in unconfirmed)
+            {
+                var refused = Candidates.Select(snapshot(reading(load)), scan, asking, now);
+                Assert(gemini.All(m => ReasonFor(refused, "antigravity", m) == "plan_sign_in_not_confirmed") && !refused.Chosen.Any(c => c.Provider.Id == "antigravity"),
+                    "An unconfirmed sign-in offered the Antigravity plan: " + load);
+            }
         }
 
         private static void PlanNeeds()
