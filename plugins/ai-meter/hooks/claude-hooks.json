@@ -1,0 +1,19 @@
+{
+  "description": "AI Meter delegation: a few lines on following delegated jobs without polling, and a Stop hook that keeps Claude from ending with a delegated job's report unread or a running job unwatched.",
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          { "type": "command", "command": "node \"${CLAUDE_PLUGIN_ROOT}/scripts/claude-hook.mjs\" session-start", "timeout": 10 }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          { "type": "command", "command": "node \"${CLAUDE_PLUGIN_ROOT}/scripts/claude-hook.mjs\" stop", "timeout": 30 }
+        ]
+      }
+    ]
+  }
+}

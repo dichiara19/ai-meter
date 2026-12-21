@@ -261,10 +261,13 @@ export function markDelivered(id) {
   if (!existsSync(deliveredFile(id))) writeFileSync(deliveredFile(id), new Date().toISOString());
 }
 
+/** Whether a job's ended report reached the coordinator. */
+export const isDelivered = (id) => existsSync(deliveredFile(id));
+
 /** Unread ends in one session, newest first. A Stop hook can also remind the coordinator of running jobs. */
 export function undelivered(session, { includeRunning = false } = {}) {
   if (!session) return [];
-  return list(Infinity).filter((job) => job.session === session && (includeRunning || ENDED.has(job.status)) && !existsSync(deliveredFile(job.id)));
+  return list(Infinity).filter((job) => job.session === session && (includeRunning || ENDED.has(job.status)) && !isDelivered(job.id));
 }
 
 export const hasEnded = (job) => ENDED.has(job.status);

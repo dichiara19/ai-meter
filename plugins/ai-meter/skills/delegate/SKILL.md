@@ -38,7 +38,7 @@ The task, and every file the agent reads, go to the provider of the chosen model
    - `wait_seconds` up to 50, only when this turn needs the result;
    - `client_request_id`, a key of your own for this task: if the call fails or its answer is lost, call again with the same key and you get the job already started, not a second one. A new task needs a new key.
 3. **Do not poll it.** A report of a job still running carries `next`, which says what to do, and `wait_command`. Follow `next`:
-   - in Claude Code, run `wait_command` with Bash and `run_in_background: true`. It ends when the job does and prints the report, which wakes you; meanwhile continue other work, or end your turn;
+   - in Claude Code, run `wait_command` with Bash, `run_in_background: true` and the `timeout` that `next` gives. It ends when the job does and prints the report, which wakes you; meanwhile continue other work, or end your turn. If you end a turn with a report unread or a job unwatched, the plugin's Stop hook sends you back with the command to run;
    - in Codex, finish independent work, then call `delegate_wait` **before ending the turn** with all pending `job_ids` and the default 50 s wait. Read `ended` and follow `next` for any remaining ids, including on timeout. A background shell command cannot wake an idle Codex turn. If the tool is deferred, discover it by name. In Code Mode start the waiting cell with `// @exec: {"yield_time_ms": 60000}` on its own first line. If it yields, resume the same cell with `wait` and that yield time. Never start another wait for a live cell or write a loop;
    - where that is not offered, call `delegate_wait` with the job ids once you have no other work left. It returns as soon as one ends, after at most 50 s.
 

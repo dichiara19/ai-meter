@@ -15,6 +15,7 @@
 import { randomUUID } from "node:crypto";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import * as claude from "./lib/claude.mjs";
 import * as jobs from "./lib/jobs.mjs";
 import { place, withMeter } from "./lib/meter.mjs";
 import { coordinatorOf } from "./lib/plan.mjs";
@@ -131,7 +132,8 @@ function nextFor(job, running = [job]) {
     const ids = JSON.stringify(running.map((item) => item.id));
     return `Continue other work, then before ending this turn call delegate_wait with job_ids ${ids} plus any other pending ids (default 50 s). Follow next on timeout. In Code Mode use yield_time_ms 60000 and resume a yielded cell with wait. Do not poll, sleep or background wait_command. Codex will not wake an idle turn.`;
   }
-  if (name.startsWith("claude") || name.includes("antigravity") || name.includes("agy")) {
+  if (name.startsWith("claude")) return claude.next(job);
+  if (name.includes("antigravity") || name.includes("agy")) {
     return "Run wait_command as a background command (Claude Code: Bash with run_in_background). It ends when the job does and prints its report, which wakes you. Then continue other work or end your turn. Do not call delegate_result or delegate_wait in a loop, and do not sleep.";
   }
   return `When no other work is left, call delegate_wait with job_ids ["${job.id}"]; it returns as soon as the job ends. Do not sleep or call delegate_result in a loop.`;

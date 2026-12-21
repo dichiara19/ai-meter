@@ -6,5 +6,6 @@
   "homepage": "https://github.com/dichiara19/ai-meter/tree/main/plugins/ai-meter",
   "repository": "https://github.com/dichiara19/ai-meter",
   "license": "Apache-2.0",
-  "keywords": ["delegation", "free models", "openrouter", "opencode", "pi", "ai-meter"]
+  "keywords": ["delegation", "free models", "openrouter", "opencode", "pi", "ai-meter"],
+  "hooks": "./hooks/claude-hooks.json"
 }

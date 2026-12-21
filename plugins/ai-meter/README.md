@@ -3,7 +3,7 @@
 A plugin for **Claude Code** and **Codex** that hands self-contained coding tasks to a coding agent you already have, such as Pi or OpenCode, on a free model, or, when you allow it, to Codex or Claude Code on your own subscription plan. [AI Meter](../../README.md) chooses where the task can run and paces it; the plugin runs the agent ([ADR 0002](../../docs/adr/0002-delegation-through-coordinator-plugins.md), [ADR 0003](../../docs/adr/0003-delegation-on-subscription-plans.md)).
 
 The same folder is both plugins, each in its coordinator's standard layout:
-- **Claude Code** reads `.claude-plugin/plugin.json` and `.mcp.json`.
+- **Claude Code** reads `.claude-plugin/plugin.json`, `.mcp.json` and the hooks it names, `hooks/claude-hooks.json`. The server's tool calls may last 120 s (`timeout` in `.mcp.json`), above the 50 s a wait can hold.
 - **Codex** reads the portable Agent Plugins 1.0.0 manifest: `plugin.json`, with its settings under `extensions.com.openai`, and `mcp.json`, where the server is declared as `stdio`.
 
 Both get the same MCP server and the same `delegate` skill. The marketplaces are at the repository root, `.claude-plugin/marketplace.json` and `.agents/plugins/marketplace.json`. The plugin's version is kept in its manifests only.
@@ -75,7 +75,8 @@ A job runs in its own worker process, so it outlives the call that started it.
 
 **Following a job without polling.** The design follows T3 Code's `delegate_task` ([plan](../../docs/plans/t3-style-delegation.md)).
 - **A job still running.** Its report carries `next`, which says what the coordinator does instead of asking again, and `wait_command`, a shell command (`node delegate.mjs wait <job>`) that ends when the job does and prints its report.
-- **Claude Code** runs that command in the background, and wakes when it ends.
+- **Claude Code** runs that command in the background, and wakes when it ends. `next` gives the Bash `timeout` too: in `claude -p` and the Agent SDK a background command stops after 30 minutes unless the call sets a longer one, at most two hours.
+- **Claude Code's hooks** back this up. `SessionStart` adds a short paragraph on following jobs without polling (about 80 tokens). `Stop` keeps Claude from ending its turn while a job of this session has an unread report, or still runs with no background wait on it, and says which command to run. It finds the session's jobs in the session's transcript, in the results of its `delegate` calls, so it needs no state shared with the server; a session not saved to disk (`--no-session-persistence`) has no transcript, and the hook then lets every stop through. Claude passes `stop_hook_active` once a Stop hook has sent it back to work: the hook then lets the stop through when what it would report has not changed, so it never loops.
 - **Codex** does other work, then calls `delegate_wait` for all pending jobs before finishing the turn. It follows `next` again if the wait expires or jobs remain. The optional Stop hook gives at most one reminder per turn for unread reports and jobs still running. It passes only job ids. Reading the report through a tool acknowledges it. Neither the hook nor a background command can restart an idle turn.
 - **Other coordinators** are told to call `delegate_wait` once they have no other work left.
 - **Reports not yet read.** Codex identifies the thread on each tool call. Without this metadata, a session lasts for the MCP server process. Every answer lists in `ended_jobs` the session's jobs that ended and whose report the coordinator has not read yet. A report of an ended job counts as read once a tool or the wait command returns it.
@@ -168,6 +169,8 @@ For the same model, the agent with the smaller fixed cost per request comes firs
 - **Claude Code.** The skill loads as `ai-meter:delegate`; each tool call appears as an MCP call to `ai-meter-delegate` with its arguments, and its JSON result. A job in the background shows as the background command running `wait_command`, when the coordinator follows `next`; otherwise not until it reads `delegate_result` or `delegate_wait`.
 - **Codex.** `codex mcp list` shows `ai-meter-delegate` from the plugin's cache folder. Tool calls appear as MCP calls in the session.
 
+Checked with Claude Code 2.1.316 run headless (`claude -p`). The background wait and the hooks were checked with Claude Code 2.1.353 run headless, with the fake AI Meter and agent of the tests: Claude ran `wait_command` in the background as `next` said, ended its turn, and was woken when the job ended. The interactive screens of both were not observed yet.
+
 Checked with Claude Code 2.1.316 run headless (`claude -p`) and Codex CLI 0.179.0 in WSL. In two `codex exec --json` runs with a local marketplace, fake AI Meter and fake Pi, one job took a single `delegate_wait` in Code Mode. In the other, the trusted Stop hook continued the turn after a premature final answer and Codex read the report with `delegate_result`.
 
 <details>
@@ -221,7 +224,7 @@ Measured on 2026-11-02 with Claude Code 2.1.316 on Sonnet 5.5 as coordinator, in
 ## Development
 
 ```bash
-node --test plugins/ai-meter/tests/delegate.test.mjs plugins/ai-meter/tests/plan.test.mjs plugins/ai-meter/tests/shell.test.mjs
+node --test plugins/ai-meter/tests/*.test.mjs
 ```
 
 The tests use a fake AI Meter (`tests/fixtures/fake-meter.mjs`, through `AI_METER_RELAY`) and fake Pi and OpenCode agents. Claude Code and Codex replay runs recorded live on a plan (`tests/fixtures/claude-plan.jsonl`, `codex-plan.jsonl`, trimmed, with no personal data). `AI_METER_JOBS` moves the jobs folder. `scripts/delegate.mjs` offers the same operations from a terminal (`start`, `result`, `status`, `cancel`, `wait`, `candidates`).
