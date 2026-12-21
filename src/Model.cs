@@ -221,6 +221,8 @@ namespace AIMeter
         /// </summary>
         public string Fix;
         public List<LocalModel> Models;   // Loaded models, for local providers only.
+        /// <summary>For the local provider: what its servers serve now or start on demand, by the port a client calls; null otherwise.</summary>
+        public List<LocalOffer> LocalOffers;
         public long GpuUsed, GpuTotal;    // GPU memory in bytes of the card shown, for local providers only.
         public long GpuModels;            // The models' part of GpuUsed, on that card alone.
         public long RamUsed, RamTotal;    // System memory of this PC in bytes, for local providers only.
@@ -326,6 +328,20 @@ namespace AIMeter
         /// it cannot be estimated, and for a server that keeps more than one copy of the weights in memory.
         /// </summary>
         public long OnDisk { get { return PlacementKnown ? Math.Max(0, FileSize - Vram - Ram) : 0; } }
+    }
+
+    /// <summary>
+    /// A model a local server answers for on a loopback port: one it holds, or one llama-swap starts on the first request.
+    /// Text is false when the server states the model gives something else (images, speech), null when it does not say.
+    /// </summary>
+    internal sealed class LocalOffer
+    {
+        public int Port;
+        public string Where;     // "Windows" or "WSL", as LocalModel.Where.
+        public string Server;    // "llama-swap", "Ollama"…
+        public string Model;
+        public bool? Text;
+        public long Context;     // Tokens; zero means unknown.
     }
 
     internal sealed class Snapshot

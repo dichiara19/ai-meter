@@ -166,6 +166,8 @@ M3 implements this section in `src/Candidates.cs` and `list_candidates`; [docs/M
 - `warnings` flags candidates a plugin must watch: `openrouter_byok_fallback` today.
 - **Best effort.** Models whose service list leaves the price or a needed capability unstated can be filled in from an agent's own model list (`models` in its definition). They are returned apart, in `best_effort`, only with `include_best_effort`, labelled with `estimated` and `unverified`, as point 4 requires. NVIDIA and Gemini have no ordinary candidates otherwise ([docs/MCP.md](../MCP.md#best-effort-candidates)).
 - Reservations and the `observed` counters come with capacity leases (M4, §3).
+- **Local models** (2026-12, part 2 of [t3-style-delegation.md](t3-style-delegation.md)). A model an agent is configured to call at a loopback address, which a local server AI Meter sees offers on that port (loaded, or started on demand by llama-swap), is a candidate with `free.kind: "local"`, a pool per server (`local:<port>`, one task at a time) and the agent's provider id as `service`. Local candidates come before every other tier unless the user avoids the model ([docs/MCP.md](../MCP.md#local-models)).
+- **`billing`** on every candidate: `local`, `free`, `free_tier` or `included_in_plan`.
 
 **`list_candidates` (M3, read tool).** It takes the task's `requirements` and a `cost_policy`. It returns the ordered candidates, each with its `limits` and `headroom`, plus the reason each excluded candidate was dropped.
 

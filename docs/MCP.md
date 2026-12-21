@@ -185,7 +185,7 @@ Each model from `list_free_models` says how its price is known and what limits a
 
 #### Order
 
-Every candidate's pool can start a task now; a pool that cannot is in `excluded`. Candidates on a subscription plan come after free ones, unless the plan's room is about to be lost ([Subscription plans](#subscription-plans)). Among free candidates, AI Meter puts the most suitable first, by the first of these keys that differs:
+Every candidate's pool can start a task now; a pool that cannot is in `excluded`. [Local models](#local-models) come first, as they cost nothing, unless the user marked the model *Avoided*: it then stands among the free ones. Candidates on a subscription plan come after free ones; a plan whose room is about to be lost comes before other plans ([Subscription plans](#subscription-plans)). Among free candidates, AI Meter puts the most suitable first, by the first of these keys that differs:
 
 1. **The user's preference.** Models marked *Preferred* in Settings › MCP › Model order come first, models marked *Avoided* last. An avoided model stays a candidate: it is used when nothing else starts, or when the coordinator pins it.
 2. **Room, in two bands.** Pools with at least 20% of their tightest limit left, or with unknown room, come before pools with less. Above that, room does not reorder models: a pool at 70% and one at 40% count the same.
@@ -216,6 +216,8 @@ The same snapshot, request, leases, preferences and known sizes give the same or
 }
 ```
 
+**`billing`** on every candidate says what a task costs and who pays: `local` (a server on this PC), `free` (a model the service lists at no price), `free_tier` (priced, free within a daily allocation) or `included_in_plan` (a subscription plan's room).
+
 `preference` is `preferred`, `neutral` or `avoided`; `room` is `enough` or `low`; `parameters_source` is `huggingface` or `model_id`, and `parameters` is null when unknown; `same_place` is present only with `from`. The context window and reply size are in `limits.per_request`.
 
 **`pools`** gives each pool once, with `max_new_jobs_now`, `remaining_share` and `binding_limit`. Models in one pool share it, so plan by pool, not by model.
@@ -236,6 +238,7 @@ The same snapshot, request, leases, preferences and known sizes give the same or
 | `key_discovery_off` | Key discovery is turned off, so the agents' keys cannot be checked |
 | `rate_limited` | The service answered "too many requests"; `until` is when AI Meter may ask again |
 | `exhausted` | A counter the service reports is used up, or a free tier has nothing left beyond its reserve; `until` is its reset |
+| `local_server_unreachable`, `local_server_not_reachable_from_wsl`, `not_offered_by_local_server`, `not_text_model`, `local_models_off` | A [local model](#local-models) whose server is down, out of reach, does not serve that model, says it gives no text, or is not read |
 
 AI Meter sees only the rate limits of its own reads and the counters services report. Rate limits an agent hits during a task are counted when its plugin releases the task's lease.
 
@@ -245,6 +248,14 @@ AI Meter sees only the rate limits of its own reads and the counters services re
 |---|---|
 | `free_tier_budget` | The model is priced and free only within a daily allocation. Stop the agent as soon as its requests cost more than the `budget.max_cost` that `claim_capacity` returns, and release the lease with their `cost` |
 | `openrouter_byok_fallback` | OpenRouter can retry a `:free` request that hit the free route's limit on a provider key the user linked to OpenRouter (BYOK), billed to that provider account. The catalogue's zero price cannot show this. Watch `output.cost` and stop the agent at the first request priced above zero, or ask the user to unlink BYOK keys before delegating |
+
+### Local models
+
+A model served on this PC costs nothing and draws on no one's quota. It is a candidate when both of these hold:
+- **an agent is configured to call it at a loopback address.** Pi's own configuration, `~/.pi/agent/models.json` (`local_models` in its [definition](#agent-definitions)), has providers with a `baseUrl` and models, each with an optional `baseUrl` of its own. Only a model whose address is on `127.0.0.1`, `localhost` or `::1` counts. A paid provider with the same model id (`qwen4-max` on a cloud service, say) never does: the address decides, not the name. The file is read only with *Use API keys already on the PC* on, since it holds keys too; no key is read for a local model.
+- **a local server AI Meter sees answers for that exact model id on that port.** Loaded models count for every server; llama-swap's `/v1/models` adds the models it starts on demand, read without starting any. A model the server says gives no text (`architecture.output_modalities` without `text`) is excluded; one it says nothing about is kept, as the agent was configured to call it. An agent in WSL reaches a server on Windows only with mirrored networking (`networkingMode=mirrored` in `%USERPROFILE%\.wslconfig`); WSL's own servers are forwarded to Windows either way.
+
+A local candidate has `service` set to the agent's provider id (`qwen4-locale`), so `describe_dispatch` fills `--provider` and `--model` as for any other, `billing: "local"`, `free.kind: "local"`, and a pool per server (`local:8800`) that takes one task at a time. Its `local` object gives `server`, `server_where`, `port`, `context_source` and `unverified`. Neither Pi's configuration nor llama-swap states tool support, so a task that needs tools gets the model with `unverified: ["tools"]`, as a [best-effort](#best-effort-candidates) candidate would, but without asking for consent: a task that fails on a local model costs only time. A model started on demand may take a while to load, and on a single card it may stop another model.
 
 ### Subscription plans
 
@@ -269,7 +280,7 @@ The windows are the 5-hour one, the weekly one, and the weekly one of the model 
 
 **Models.** Claude Code offers `sonnet`, `opus`, `fable` and `haiku`, in that order (its definition's list); Codex the models its own cache lists for people to pick, in Codex's order. Plan models must meet the task's `tools`, `min_context` and `min_output_tokens` like free ones, with the same reasons, and a limit nobody states fails a stated need (`context_unknown`, `output_unknown`). The stated limits: Codex's cache gives each model's context window; Claude Code's definition gives `sonnet`'s context (1,000,000) and reply size (128,000), as Claude Code itself reported them on 2026-11-12, and nothing for the other aliases.
 
-**Order.** Free candidates come first and the plan is the fallback, except when a plan's room is about to be lost: a 5-hour window resetting within the hour, or a weekly one within a day, with room above the reserve. Such a plan comes before every free candidate. Among a plan's candidates its own model order holds. `rank.plan` is `expiring` or `fallback`, and `rank.why` says which.
+**Order.** Free candidates come first and plans are the fallback. A plan whose room is about to be lost (a 5-hour window resetting within the hour, or a weekly one within a day, with room above the reserve) comes before other plans, after every free candidate ([ADR 0007](adr/0007-delegation-without-polling.md) decision 5, which changed this order on 2026-12-21). Among a plan's candidates its own model order holds. `rank.plan` is `expiring` or `fallback`, and `rank.why` says which.
 
 **What a plan candidate adds:**
 
@@ -525,6 +536,7 @@ The coding agents AI Meter knows are data, like services: `agents/*.json`, built
 | `keys` | Where the agent keeps API keys: a home-relative `file` and a JSON `path`, with `{id}` for the service's aliases (`auth.ids` in its service definition), or a `file` with `"format": "env"`, a dotenv file of `NAME=value` lines read by the variable names in the service's `auth.env` (Hermes keeps its keys this way) |
 | `package` | npm package, to read the version without running the agent; an agent npm installed in WSL also needs `node` |
 | `models` | The agent's own model list, for [best-effort candidates](#best-effort-candidates) and a plan's models: `format` (`pi`, `models.dev` or `codex`), `file` under `{home}/` or `{package}/` with `{provider}` for the service's alias, and optional `versions` whose layout was checked. Pi: `{package}/node_modules/@earendil-works/pi-ai/dist/providers/data/{provider}.json` for 1.x; OpenCode: `{home}/.cache/opencode/models.json`; Codex: `{home}/.codex/models_cache.json`, of which only each model's slug, name, visibility, priority and context window are read |
+| `local_models` | The user's own model configuration, for [local models](#local-models): `format` (`pi-custom`) and `file` under `{home}/` only. Pi: `{home}/.pi/agent/models.json`, of which each provider's `baseUrl` and each model's `id`, `name`, `baseUrl`, `contextWindow`, `maxTokens`, `reasoning` and `cost` are read |
 | `program_folders` | Further home-relative folders per place where the program may be, searched after the usual ones; `*` stands for each subfolder, most recently written first (Codex's app keeps `codex.exe` in `AppData/Local/OpenAI/Codex/bin/<build>`) |
 | `plan` | For an agent that runs on a subscription plan with its own sign-in ([Subscription plans](#subscription-plans)): `service` (whose windows AI Meter reads), optional `models`, most suitable first: ids, or objects with `id` and the `context_tokens` and `max_output_tokens` a source states (otherwise the agent's `models` list), and `sign_in`: the `arguments` of its status command, with `json_field` and `expect`, or `text`, that show a plan sign-in. A plan without a sign-in check is ignored |
 | `dispatch` | How a plugin starts it. Without it, the agent is reported in `runtimes.unsupported` |

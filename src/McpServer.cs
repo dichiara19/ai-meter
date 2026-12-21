@@ -142,8 +142,10 @@ namespace AIMeter
                 Tool("list_local_models", "Models loaded by local servers such as Ollama, LM Studio and llama.cpp, on Windows and WSL, " +
                      "with memory, context and activity.", new Dictionary<string, object> { { "refresh", localRefresh } }, false),
                 Tool("list_candidates", "Where a task can run now for free: free models that meet the task's needs, that a coding agent " +
-                     "on this PC (Pi or OpenCode, on Windows or in any running WSL distribution) can already call with its own key, and whose limits have room. Ordered by suitability, " +
-                     "most suitable first: the user's preferred models, pools with room, the model's track record on this PC, a reply size of at least 16k tokens, " +
+                     "on this PC (Pi or OpenCode, on Windows or in any running WSL distribution) can already call with its own key, and whose limits have room. " +
+                     "Models served on this PC come first (billing local): those an agent is configured to call at 127.0.0.1 and a local server such as " +
+                     "llama-swap answers for, loaded or started on demand, one task at a time per server. Every candidate states billing: local, free, " +
+                     "free_tier or included_in_plan. Then ordered by suitability, most suitable first: the user's preferred models, pools with room, the model's track record on this PC, a reply size of at least 16k tokens, " +
                      "the model's total weights (unknown first), context, measured speed; for the same model, the agent with the smaller prompt per request and, with from, " +
                      "the agent in the plugin's place. rank says why each candidate stands where it is; the same request gives the same order. pools gives " +
                      "how many new tasks each pool can take now: models in one pool share it. excluded says why every other model " +
@@ -171,7 +173,7 @@ namespace AIMeter
                          { "include_free_tier", Property("boolean", "Also accept free-tier models: priced, but free within a daily allocation the plugin must keep to with claim_capacity's budget. Off by default.") },
                          { "from", new Dictionary<string, object> { { "type", "string" }, { "enum", new List<object> { "windows", "wsl" } },
                              { "description", "Where the caller runs. For the same model, an agent in that place comes first, which avoids starting it through wsl.exe." } } },
-                         { "include_plan", Property("boolean", "Also accept capacity included in a subscription plan the user allowed in Settings: Claude Code on the Claude plan, Codex on the ChatGPT plan, with their own sign-in. Never pay-as-you-go: a plan with extra usage or credits on, or below the user's reserve, is excluded. Free models come first unless a plan's room is about to be lost at a reset. Ask the user first. Off by default.") },
+                         { "include_plan", Property("boolean", "Also accept capacity included in a subscription plan the user allowed in Settings: Claude Code on the Claude plan, Codex on the ChatGPT plan, with their own sign-in. Never pay-as-you-go: a plan with extra usage or credits on, or below the user's reserve, is excluded. Free models come first; a plan whose room is about to be lost at a reset comes before other plans. Ask the user first. Off by default.") },
                          { "coordinator", Property("string", "The service the caller itself runs on, such as claude or openai. A plan on that service saves nothing and is excluded (same_plan_as_coordinator); without it, every plan is excluded.") },
                          { "refresh", refresh("their limits") },
                          { "max_age_seconds", maxAge("their limits") },
@@ -757,6 +759,7 @@ namespace AIMeter
             if (snap == null) return error("AI Meter is still reading the first data; try again in a few seconds.");
             if (agent.Plan != null && agent.Plan.Service == service) return PlanDelegation(name, args, agent, snap, model, now);
             var provider = snap.Providers.FirstOrDefault(p => p.Catalogue != null && p.Id == service);
+            if (provider == null && !Json.Bool(args, "managed") && runtimes().Access.Any(a => a.Local && a.Service == service && a.Runtime == runtime)) return LocalDelegation(name, args, agent, snap, service, model, now);
             var free = provider == null ? null : provider.Catalogue.Models.FirstOrDefault(m => m.Id == model);
             if (free == null) return error("This model is not in the service's current model list; call list_candidates first.");
             if (agent.Dispatch == null) return error(agent.Name + " is not supported for delegation yet: no way to start it has been verified.");
@@ -771,7 +774,7 @@ namespace AIMeter
                              " (WSL counts only while it runs); list_candidates gives the runtimes found, and runtimes.unsupported why others cannot be used.");
             // Without a place, the copy the user prefers comes first, as in list_candidates.
             string preferred = Candidates.PreferredManagedPlace(Settings.Current == null ? null : Settings.Current.ManagedPiPrefer);
-            var access = scan.Access.Where(a => !a.Plan && a.Service == service && a.Runtime == runtime && here(a.Where, a.Distro, a.Managed))
+            var access = scan.Access.Where(a => !a.Plan && !a.Local && a.Service == service && a.Runtime == runtime && here(a.Where, a.Distro, a.Managed))
                 .OrderBy(a => a.Managed && a.Where != preferred ? 1 : 0).ThenBy(a => a.Where, StringComparer.Ordinal).ThenBy(a => a.Distro, StringComparer.Ordinal).FirstOrDefault();
             // The managed copy's keys were copied by the user's choice, so they are known with key discovery off too.
             if (access == null && scan.KeyDiscoveryOff) return error("Key discovery is off in AI Meter's settings, so it cannot tell which keys " + agent.Name + " holds.");
@@ -893,6 +896,42 @@ namespace AIMeter
         }
 
         /// <summary>
+        /// describe_dispatch and claim_capacity for a local model (Candidates.SelectLocal), checked again as
+        /// list_candidates did: the server answers for the model now and the agent here is configured to call it. The
+        /// lease takes the server's single slot; the answers say billing "local".
+        /// </summary>
+        private Dictionary<string, object> LocalDelegation(string name, Dictionary<string, object> args, RuntimeKind agent, Snapshot snap, string service, string model, DateTime now)
+        {
+            string where = Json.Str(args, "where"), distro = Json.Str(args, "distro");
+            // The room before leases, as for free pools: Claim counts the active ones itself, together with taking the slot.
+            var selection = Candidates.Select(snap, runtimes(), new Requirements { Service = service }, now);
+            var c = selection.Chosen.FirstOrDefault(x => x.Local != null && x.Model.Id == model && x.Access.Runtime == agent.Id &&
+                (where == null || x.Access.Where == where) && (distro == null || x.Access.Distro == distro));
+            if (c == null)
+            {
+                var why = selection.Excluded.FirstOrDefault(e => e.Models.Contains(model));
+                return ToolResult(new Dictionary<string, object> { { "error", "This local model cannot take a task here now (" + (why == null ? "not_in_agent_configuration" : why.Reason) +
+                    "); call list_candidates first." } }, true);
+            }
+            if (name == "claim_capacity")
+            {
+                var lease = leases.BackoffUntil(c.Pool) > now ? null : leases.Claim(c.Pool, service, model, agent.Id, Json.Str(args, "client"), (int)(Json.Num(args, "ttl_seconds") ?? 0), c.Room.MaxNewJobs, now);
+                if (lease == null)
+                    return ToolResult(new Dictionary<string, object> { { "refused", true }, { "pool", c.Pool }, { "headroom", RoomJson(Candidates.Room(service, new List<RateLimit>(), now, leases, c.Pool)) } }, false);
+                return ToolResult(new Dictionary<string, object>
+                {
+                    { "lease_id", lease.Id }, { "pool", c.Pool }, { "expires_at", Time(lease.ExpiresAtUtc.ToLocalTime()) }, { "coverage", "ai_meter_leases_only" }, { "billing", Candidates.BillingLocal },
+                }, false);
+            }
+            var plan = Dispatch.Describe(c.Access, model, Json.Str(args, "mode"), Json.Str(args, "workspace"), Json.Str(args, "from") ?? "windows",
+                c.Access.Distro ?? (Settings.Current == null ? null : Settings.Current.WslDistro), c.Access.Version);
+            if (!plan.Supported) return ToolResult(new Dictionary<string, object> { { "supported", false }, { "reason", plan.Reason }, { "runtime", agent.Id }, { "where", c.Access.Where } }, false);
+            var described = DispatchJson(plan, c.Access, c.Pool);
+            described["billing"] = Candidates.BillingLocal;
+            return ToolResult(described, false);
+        }
+
+        /// <summary>
         /// list_candidates: the ordered candidates, the best-effort ones when asked for (or how many there would be),
         /// each pool's room once, the exclusions and the runtimes found.
         /// </summary>
@@ -907,11 +946,9 @@ namespace AIMeter
                     { "credential", c.Access.Credential }, { "pool", c.Pool }, { "free", FreeJson(c.Model.Free) },
                     { "limits", c.Plan != null ? PlanLimitsJson(c) : LimitsJson(c.Provider, c.Model) },
                 };
-                if (c.Plan != null)
-                {
-                    d["billing"] = Candidates.IncludedInPlan;
-                    d["plan"] = PlanJson(c.Plan);
-                }
+                d["billing"] = Candidates.BillingOf(c);
+                if (c.Plan != null) d["plan"] = PlanJson(c.Plan);
+                if (c.Local != null) d["local"] = LocalJson(c);
                 var warnings = Dispatch.Warnings(c.Provider.Id);
                 if (Candidates.IsFreeTier(c.Model)) warnings.Add(FreeTierBudget);
                 if (c.Estimated != null) warnings.Insert(0, "best_effort");
@@ -982,6 +1019,21 @@ namespace AIMeter
             return d;
         }
 
+        /// <summary>
+        /// Where a local candidate runs: its server and port, and which facts the task needs rest on no one's word
+        /// (unverified: "tools" when the task needs them and neither the agent's configuration nor the server says).
+        /// </summary>
+        private static Dictionary<string, object> LocalJson(Candidate c)
+        {
+            return new Dictionary<string, object>
+            {
+                { "server", c.Local.Server }, { "server_where", c.Local.Where == "WSL" ? "wsl" : "windows" }, { "port", c.Local.Port },
+                { "configured_in", "agent:" + c.Access.Runtime }, { "context_source", c.Local.Context > 0 ? "server" : "agent:" + c.Access.Runtime },
+                { "unverified", c.Unverified.Cast<object>().ToList() },
+                { "note", "Served on this PC at no cost, one task at a time. A model started on demand may take a while to load first." },
+            };
+        }
+
         /// <summary>"windows" or "wsl", or null for anything else.</summary>
         private static string KnownPlace(string where) { return where == "windows" || where == "wsl" ? where : null; }
 
@@ -1021,7 +1073,7 @@ namespace AIMeter
             {
                 // A plan candidate stands by its tier and its plan's own model order: say those, not the free models' keys.
                 var b = c.Plan.Binding;
-                parts.Add("included in the " + c.Plan.Service + " plan" + (c.Plan.Expiring ? "; room about to be lost at a reset, so before free models" : ", after free models"));
+                parts.Add("included in the " + c.Plan.Service + " plan" + (c.Plan.Expiring ? ", after free models; room about to be lost at a reset, so before other plans" : ", after free models"));
                 if (b != null)
                     parts.Add(string.Format(CultureInfo.InvariantCulture, "{0} window {1:0}% left above a {2}% reserve{3}", b.Name, b.RemainingPercent, b.ReservePercent,
                         b.ResetsAt.HasValue ? ", resets " + Time(b.ResetsAt.Value) : ""));
@@ -1030,6 +1082,7 @@ namespace AIMeter
                 string said = string.Join("; ", parts);
                 return char.ToUpperInvariant(said[0]) + said.Substring(1) + ".";
             }
+            if (c.Local != null) parts.Add("served on this PC by " + c.Local.Server + (r.Preference == "avoided" ? ", but avoided, so among free models" : ", so before free models"));
             if (r.Preference != "neutral") parts.Add(r.Preference + " by the user");
             if (r.LowRoom) parts.Add("pool low on room (" + Math.Round(r.RoomRatio.Value * 100) + "% left)");
             parts.Add(r.Record.Tried || r.Record.RateLimited > 0

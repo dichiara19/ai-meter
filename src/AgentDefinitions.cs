@@ -36,6 +36,11 @@ namespace AIMeter
         public AgentDispatch Dispatch;
         /// <summary>Where the agent keeps its own model list, for best-effort candidates; null when it declares none.</summary>
         public AgentModelSource Models;
+        /// <summary>
+        /// The user's own model configuration ("local_models"), for the providers it points at a server on this PC's
+        /// loopback address: local candidates (Candidates.SelectLocal); null when the agent declares none.
+        /// </summary>
+        public AgentModelSource LocalModels;
         /// <summary>The subscription plan the agent can draw on when signed in to it (ADR 0003); null for agents that use keys.</summary>
         public AgentPlan Plan;
         /// <summary>
@@ -92,6 +97,9 @@ namespace AIMeter
             if (dispatch != null) kind.Dispatch = AgentDispatch.FromJson(dispatch);
             var models = Json.Obj(d, "models");
             if (models != null) kind.Models = AgentModelSource.FromJson(models);
+            var local = Json.Obj(d, "local_models");
+            if (local != null) kind.LocalModels = AgentModelSource.FromJson(local);
+            if (kind.LocalModels != null && !kind.LocalModels.File.StartsWith("{home}/", StringComparison.Ordinal)) kind.LocalModels = null;   // The user's own file, never the package's.
             var plan = Json.Obj(d, "plan");
             if (plan != null) kind.Plan = AgentPlan.FromJson(plan);
             var folders = Json.Obj(d, "program_folders");

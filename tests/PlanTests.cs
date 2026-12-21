@@ -17,7 +17,7 @@ namespace AIMeter
         {
             test("A plan is offered only when asked for, allowed in Settings and not the coordinator's own", PolicyGate);
             test("A plan needs a fresh reading of a plan sign-in, no paid usage beyond it and room above the reserve", PlanRoomRules);
-            test("Free models come first, a plan whose room is about to be lost before them, in the plan's model order", PlanOrder);
+            test("Free models come first, then a plan whose room is about to be lost, in the plan's model order", PlanOrder);
             test("Codex's own model list gives the ChatGPT plan's models in its order", CodexModelList);
             test("list_candidates reports a plan candidate with its windows, reserve and reason", PlanCandidateTool);
             test("describe_dispatch starts a plan agent from a clean environment, with a sign-in check", PlanDispatch);
@@ -231,11 +231,14 @@ namespace AIMeter
             // The 5-hour window resets in 40 minutes with room above its reserve: that room is about to be lost.
             var expiring = PlanUsage("plan", 20, 30, now, TimeSpan.FromMinutes(40));
             var s = Candidates.Select(Fixture(now, expiring), Scan(), Asking("openai", "claude"), now);
-            Assert(Order(s).First() == "claude/sonnet@claude" && Order(s)[4] == "openrouter/z/large:free@pi", "A plan about to lose its room did not come before free models: " + string.Join(", ", Order(s)));
-            Assert(s.Chosen[0].Plan.Expiring && s.Chosen[0].Rank != null, "The candidate does not say its room is about to be lost.");
+            int firstPlan = s.Chosen.FindIndex(c => c.Plan != null);
+            Assert(Order(s).First() == "openrouter/z/large:free@pi" && firstPlan > 0 && s.Chosen.Skip(firstPlan).All(c => c.Plan != null) && Order(s)[firstPlan] == "claude/sonnet@claude",
+                "Free models did not come before a plan about to lose its room, or the plan lost its model order: " + string.Join(", ", Order(s)));
+            Assert(s.Chosen[firstPlan].Plan.Expiring && s.Chosen[firstPlan].Rank != null, "The candidate does not say its room is about to be lost.");
 
             var weekEnd = PlanUsage("plan", 20, 30, now, null, TimeSpan.FromHours(20));
-            Assert(Order(Candidates.Select(Fixture(now, weekEnd), Scan(), Asking("openai", "claude"), now)).First() == "claude/sonnet@claude", "A week about to reset with room did not come first.");
+            var weekEndSelection = Candidates.Select(Fixture(now, weekEnd), Scan(), Asking("openai", "claude"), now);
+            Assert(Order(weekEndSelection).First() == "openrouter/z/large:free@pi" && weekEndSelection.Chosen.First(c => c.Plan != null).Plan.Expiring, "A week about to reset with room was not marked expiring after the free models.");
             var later = PlanUsage("plan", 20, 30, now, TimeSpan.FromMinutes(90), TimeSpan.FromHours(30));
             Assert(Order(Candidates.Select(Fixture(now, later), Scan(), Asking("openai", "claude"), now)).First() == "openrouter/z/large:free@pi", "A plan not about to reset came before free models.");
             var past = PlanUsage("plan", 20, 30, now, TimeSpan.FromMinutes(-5));

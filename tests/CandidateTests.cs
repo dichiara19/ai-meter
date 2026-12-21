@@ -29,6 +29,8 @@ namespace AIMeter
             test("A model's track record counts released leases, is kept on disk and forgets after 30 days", ModelTrackRecord);
             test("Model sizes come from Hugging Face's answer or the model id, and only a plain repository is looked up", ModelSizeSources);
             test("list_candidates explains each candidate's rank and orders by the caller's place", RankTool);
+            test("A model an agent calls at a loopback address and a local server offers is a local candidate, first", LocalCandidates);
+            test("list_candidates states billing, and describe_dispatch and claim_capacity serve a local candidate", LocalCandidateTools);
         }
 
         private static void Assert(bool condition, string message)
@@ -558,6 +560,102 @@ namespace AIMeter
             Assert(small.Contains("replies capped at 8,192 tokens"), "A small reply was not explained: " + small);
             var none = ((IList)call("{\"from\":\"mars\"}")["candidates"]).OfType<Dictionary<string, object>>().First();
             Assert(!Json.Obj(none, "rank").ContainsKey("same_place"), "An unknown place was taken as the caller's.");
+        }
+
+        /// <summary>
+        /// Pi's own configuration: qwen4 at 127.0.0.1:8800 (llama-swap), a model of the same provider elsewhere, a paid
+        /// look-alike with the same id and a host that only starts like a loopback address.
+        /// </summary>
+        private const string PiCustom = "{ \"providers\": { " +
+            "\"qwen4-locale\": { \"baseUrl\": \"http://127.0.0.1:8800/v1\", \"apiKey\": \"none\", \"models\": [ { \"id\": \"qwen4\", \"name\": \"Qwen4 local\", " +
+            "\"contextWindow\": 524288, \"maxTokens\": 32768, \"reasoning\": true }, { \"id\": \"elsewhere\", \"baseUrl\": \"https://api.example.com/v1\" } ] }, " +
+            "\"explabs\": { \"models\": [ { \"id\": \"qwen4\", \"baseUrl\": \"https://api.experientiallabs.ai/v1\", \"cost\": { \"input\": 1.5, \"output\": 4.5 } } ] }, " +
+            "\"copycat\": { \"baseUrl\": \"http://127.0.0.1.example.com:8800/v1\", \"models\": [ { \"id\": \"qwen4\" } ] } } }";
+
+        /// <summary>Pi in WSL with that configuration and the keys of Pi(), WSL reaching Windows' loopback address.</summary>
+        private static RuntimeScan LocalScan()
+        {
+            string root = Home(@"home\someone\.pi\agent\models.json", PiCustom, @"home\someone\.local\bin\pi", "");
+            var scan = Candidates.Scan(null, new[] { new WslPlace { Distro = "Test-1", Home = Path.Combine(root, @"home\someone") } }, Candidates.Kinds, true);
+            scan.Access.AddRange(Pi().Access);
+            scan.WslReachesWindows = true;
+            return scan;
+        }
+
+        /// <summary>The free models of Fixture, and a local server whose offers are given.</summary>
+        private static Snapshot WithLocal(params LocalOffer[] offers)
+        {
+            var snap = Fixture(10);
+            snap.Providers.Add(new ProviderState { Id = "local", Name = "Local models", Models = new List<LocalModel>(), LocalOffers = offers.ToList() });
+            return snap;
+        }
+
+        private static LocalOffer Swap(string model, bool? text = true)
+        {
+            return new LocalOffer { Port = 8800, Where = "Windows", Server = "llama-swap", Model = model, Text = text, Context = 524288 };
+        }
+
+        private static void LocalCandidates()
+        {
+            NetworkBackoff.Clear();
+            Assert(AgentModels.LoopbackPort("http://localhost:11434/v1") == 11434 && AgentModels.LoopbackPort("http://[::1]:8800") == 8800 &&
+                   AgentModels.LoopbackPort("http://127.0.0.1@evil.example:8800/") == 0 && AgentModels.LoopbackPort("https://127.0.0.1.example.com/") == 0 &&
+                   AgentModels.LoopbackPort("file:///127.0.0.1") == 0 && AgentModels.LoopbackPort(null) == 0, "A loopback address was misread.");
+            var scan = LocalScan();
+            Assert(scan.Access.Where(a => a.Local).Select(a => a.Service + "@" + a.Where).SequenceEqual(new[] { "qwen4-locale@wsl" }),
+                "Only the provider at a loopback address may be local: " + string.Join(", ", scan.Access.Where(a => a.Local).Select(a => a.Service)));
+
+            var s = Candidates.Select(WithLocal(Swap("ls_comfyui", null), Swap("qwen4")), scan, new Requirements { Tools = true }, DateTime.Now);
+            var first = s.Chosen[0];
+            Assert(first.Provider.Id == "qwen4-locale" && first.Model.Id == "qwen4" && first.Pool == "local:8800" && first.Local.Server == "llama-swap" &&
+                   first.Model.Free.Kind == "local" && first.Unverified.SequenceEqual(new[] { "tools" }), "The local model is not the first candidate: " + string.Join(", ", Order(s)));
+            Assert(s.Chosen.Count(c => c.Local != null) == 1 && Order(s).Skip(1).SequenceEqual(new[] { "openrouter/z/large:free", "experientiallabs/luna", "openrouter/a/small:free" }),
+                "Free candidates changed, or a paid look-alike became local: " + string.Join(", ", Order(s)));
+            Assert(!s.Excluded.Any(e => e.Service == "explabs" || e.Service == "copycat"), "A provider at a remote address was treated as local.");
+
+            // The user's avoidance puts it among the free models, last.
+            var avoided = Candidates.Select(WithLocal(Swap("qwen4")), scan, new Requirements { Preferences = new Dictionary<string, string> { { "qwen4-locale|qwen4", Candidates.Avoided } } }, DateTime.Now);
+            Assert(Order(avoided).Last() == "qwen4-locale/qwen4", "An avoided local model still came first: " + string.Join(", ", Order(avoided)));
+
+            Func<Snapshot, RuntimeScan, string> reason = (snap, sc) => Excluded(Candidates.Select(snap, sc, new Requirements(), DateTime.Now), "qwen4-locale").Reason;
+            Assert(reason(WithLocal(), scan) == "local_server_unreachable", "A server that is down gave no reason.");
+            Assert(reason(WithLocal(Swap("qwen4", false)), scan) == "not_text_model", "A model the server says is not text was offered.");
+            Assert(reason(WithLocal(Swap("other")), scan) == "not_offered_by_local_server", "A model the server does not offer was accepted.");
+            Assert(reason(Fixture(10), scan) == "local_models_off", "Without local models read, the reason is wrong.");
+            scan.WslReachesWindows = false;
+            Assert(reason(WithLocal(Swap("qwen4")), scan) == "local_server_not_reachable_from_wsl", "WSL without mirrored networking reached a Windows server.");
+            scan.WslReachesWindows = true;
+
+            // One task at a time per server.
+            var book = new LeaseBook(null);
+            book.Claim("local:8800", "qwen4-locale", "qwen4", "pi", "test", 600, 1, DateTime.Now);
+            Assert(Excluded(Candidates.Select(WithLocal(Swap("qwen4")), scan, new Requirements(), DateTime.Now, book), "qwen4-locale").Reason == "leased", "A busy local server took a second task.");
+        }
+
+        private static void LocalCandidateTools()
+        {
+            NetworkBackoff.Clear();
+            var snap = WithLocal(Swap("qwen4"));
+            var scan = LocalScan();
+            var server = new McpServer(() => snap, () => false, null, null, () => scan, new LeaseBook(null));
+            Func<string, string, Dictionary<string, object>> call = (tool, arguments) => Json.Obj(Json.Obj(Json.Parse(server.Handle(
+                "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"" + tool + "\",\"arguments\":" + arguments + "}}")), "result"), "structuredContent");
+
+            var candidates = ((IList)call("list_candidates", "{\"tools\":true,\"from\":\"wsl\"}")["candidates"]).OfType<Dictionary<string, object>>().ToList();
+            var local = Json.Obj(candidates[0], "local");
+            Assert(Json.Str(candidates[0], "billing") == "local" && Json.Str(local, "server") == "llama-swap" && Json.Num(local, "port") == 8800 &&
+                   ((IList)local["unverified"]).OfType<string>().SequenceEqual(new[] { "tools" }), "The local candidate lacks its billing or server.");
+            Assert(candidates.Skip(1).All(c => Json.Str(c, "billing") == "free") && !candidates[0].ContainsKey("best_effort"), "Free candidates do not state their billing.");
+
+            string candidate = "{\"service\":\"qwen4-locale\",\"model\":\"qwen4\",\"runtime\":\"pi\",\"where\":\"wsl\",\"from\":\"wsl\"";
+            var plan = call("describe_dispatch", candidate + ",\"workspace\":\"/home/someone/w\"}");
+            var args = ((IList)plan["arguments"]).OfType<string>().ToList();
+            Assert(Json.Bool(plan, "supported") && Json.Str(plan, "billing") == "local" && Json.Str(plan, "pool") == "local:8800" && Json.Str(plan, "task_input") == "stdin" &&
+                   args[args.IndexOf("--provider") + 1] == "qwen4-locale" && args[args.IndexOf("--model") + 1] == "qwen4", "A local candidate was not described like a free one: " + Json.Serialize(plan));
+            var claim = call("claim_capacity", candidate + "}");
+            Assert(Json.Str(claim, "lease_id") != null && Json.Str(claim, "pool") == "local:8800" && Json.Str(claim, "billing") == "local", "No lease on the local server.");
+            Assert(Json.Bool(call("claim_capacity", candidate + "}"), "refused"), "A busy local server granted a second lease.");
+            Assert(call("describe_dispatch", "{\"service\":\"explabs\",\"model\":\"qwen4\",\"runtime\":\"pi\"}").ContainsKey("error"), "A paid look-alike was described.");
         }
     }
 }

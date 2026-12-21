@@ -47,6 +47,8 @@ A server added with `claude mcp add`, `codex mcp add` or `agy mcp add` does not 
      2. free ones;
      3. plan room about to be lost at a reset;
      4. plan room within the reserve, with consent.
+
+     This amends [ADR 0003](0003-delegation-on-subscription-plans.md) decision 5, which put a plan about to lose its room before free models. The maintainer chose free models first (2026-12-21); the expiring plan now leads the plans only.
    - A local candidate is a model a local server on this PC offers, called by an agent through a loopback address. Paid models with similar names on other providers never count as local.
    - The coordinator can still pin any allowed target.
 6. **Each coordinator gets its own wiring, in its own part of the work.** Each part is checked against that CLI's sources and verified live:

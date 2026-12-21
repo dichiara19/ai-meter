@@ -11,8 +11,8 @@ namespace AIMeter
     /// a fresh reading shows the plan signed in, with no paid usage beyond it and room above the user's reserve in every
     /// window. Anything unknown excludes the plan, with the reason: room is never assumed.
     ///
-    /// Free candidates come first and the plan is the fallback, except when a plan's room is about to be lost: a 5-hour
-    /// window resetting within the hour, or a weekly one within a day (PlanTier).
+    /// Free candidates come first and plans are the fallback; among plans, one whose room is about to be lost (a 5-hour
+    /// window resetting within the hour, or a weekly one within a day) comes first (PlanTier).
     /// </summary>
     internal static partial class Candidates
     {
@@ -20,7 +20,7 @@ namespace AIMeter
         public const int DefaultReserveFiveHours = 40, DefaultReserveWeek = 25;
         /// <summary>A plan reading older than this tells nothing about the room now.</summary>
         public static readonly TimeSpan PlanReadingMaxAge = TimeSpan.FromMinutes(15);
-        /// <summary>Room left this close to a window's reset is about to be lost: such a plan comes before free models.</summary>
+        /// <summary>Room left this close to a window's reset is about to be lost: such a plan comes before other plans.</summary>
         public static readonly TimeSpan ExpiringFiveHours = TimeSpan.FromHours(1), ExpiringWeek = TimeSpan.FromDays(1);
 
         /// <summary>The kind of cost of a plan candidate, as list_candidates reports it.</summary>
@@ -198,12 +198,14 @@ namespace AIMeter
         }
 
         /// <summary>
-        /// Where a candidate stands against the others before any other key: 0 for a plan whose room is about to be lost,
-        /// 1 for a free model, 2 for any other plan (free models first, the plan as the fallback).
+        /// Where a candidate stands against the others before any other key but locality: 0 for a free model, 1 for a plan
+        /// whose room is about to be lost, 2 for any other plan. Free models come first and plans are the fallback, the one
+        /// about to lose its room before the others (the maintainer's order of 2026-12-21, ADR 0007 decision 5, which
+        /// amends ADR 0003 decision 5).
         /// </summary>
         private static int PlanTier(Candidate c, DateTime now)
         {
-            return c.Plan == null ? 1 : c.Plan.Expiring ? 0 : 2;
+            return c.Plan == null ? 0 : c.Plan.Expiring ? 1 : 2;
         }
     }
 
