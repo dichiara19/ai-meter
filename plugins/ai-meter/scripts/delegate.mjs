@@ -60,7 +60,8 @@ async function main() {
       // Without --timeout it waits as long as a job can last: every job ends by its own timeout at the latest.
       const found = await jobs.waitAny(positional, Number(named.timeout) || jobs.MAXIMUM_TIMEOUT_SECONDS + 600);
       const ended = found.filter(jobs.hasEnded);
-      for (const job of ended) jobs.markDelivered(job.id);
+      // The reports count as read once printed (see the end of this file).
+      delivered = ended.map((job) => job.id);
       return { ended: ended.map((job) => report.full(job, jobs.root())), running: found.filter((job) => !jobs.hasEnded(job)).map(report.brief) };
     }
     case "candidates":
@@ -70,8 +71,10 @@ async function main() {
   }
 }
 
+let delivered = [];   // Jobs whose ended report the wait command prints: marked read once it is written.
+
 main().then(
-  (result) => result !== undefined && console.log(JSON.stringify(result, null, 2)),
+  (result) => result !== undefined && process.stdout.write(JSON.stringify(result, null, 2) + "\n", (error) => !error && delivered.forEach(jobs.markDelivered)),
   (error) => {
     console.error(error.message);
     process.exitCode = 1;

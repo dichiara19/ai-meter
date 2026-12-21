@@ -375,6 +375,11 @@ class AntigravityReader extends Reader {
       return;
     }
     if (step.step_type !== "tool") return;
+    // Text written before a tool call is progress, not the answer: only text after the last tool call, or the result's
+    // own response, can be the final answer.
+    this.answer = "";
+    this.answerStep = null;
+    this.stepText = "";
     const info = step.tool_info || {};
     const id = step.step_index !== undefined ? String(step.step_index) : "step-" + ++this.calls;
     const { tool, args } = antigravityTool(info.name || step.tool_name, info.parameters);

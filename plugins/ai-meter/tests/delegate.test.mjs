@@ -3,7 +3,7 @@
 
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
@@ -1354,6 +1354,13 @@ test("for Antigravity CLI, the MCP server strips toolSummary and caps inline res
     assert.equal(done.structuredContent.result_truncated, true);
     assert.equal(done.structuredContent.answer_truncated, true);
     assert.match(done.structuredContent.full_report_note, /job\.json/);
+    // A report cut to fit stays unread, so it is listed again, until delegate_result returns it.
+    send({ id: 4, method: "tools/call", params: { name: "delegate_candidates", arguments: {} } });
+    assert.deepEqual((await answer(4)).result.structuredContent.ended_jobs.map((j) => j.job_id), [done.structuredContent.job_id]);
+    send({ id: 5, method: "tools/call", params: { name: "delegate_result", arguments: { job_id: done.structuredContent.job_id } } });
+    await answer(5);
+    send({ id: 6, method: "tools/call", params: { name: "delegate_candidates", arguments: {} } });
+    assert.equal((await answer(6)).result.structuredContent.ended_jobs, undefined);
   } finally {
     server.stdin.end();
     server.kill();
@@ -1504,4 +1511,61 @@ test("a Codex wait timeout names every pending id and explains how to resume a y
     server.kill();
     await Promise.all(ids.map((id) => jobs.cancel(id)));
   }
+});
+
+test("an idempotency key whose job is not published yet is never taken over while its owner lives", async () => {
+  const { workspace } = setUp({ candidates: [pi] });
+  const first = await jobs.wait(jobs.start({ task: "x", workspace, client_request_id: "slow-start" }).id, 20);
+  const claims = join(dirname(jobs.root()), "requests");
+  const claimFile = join(claims, readdirSync(claims)[0]);
+  const claim = JSON.parse(readFileSync(claimFile, "utf8"));
+  assert.equal(claim.owner_pid, process.pid);
+  // As if the first call had claimed the key and not yet saved its job: its folder does not exist.
+  rmSync(join(jobs.root(), first.id), { recursive: true, force: true });
+
+  assert.throws(() => jobs.start({ task: "x", workspace, client_request_id: "slow-start" }), /still starting its job/);
+  assert.ok(existsSync(claimFile), "the live owner's claim is kept");
+
+  const gone = spawn(process.execPath, ["-e", ""]);
+  await new Promise((resolve) => gone.on("exit", resolve));
+  writeFileSync(claimFile, JSON.stringify({ ...claim, owner_pid: gone.pid }));
+  const retried = jobs.start({ task: "x", workspace, client_request_id: "slow-start" });
+  assert.notEqual(retried.id, first.id, "a claim whose owner exited without publishing is given up");
+  await jobs.wait(retried.id, 20);
+});
+
+test("a lease on another pool than the dispatch is given back and the candidate skipped; the claim names the place", async () => {
+  const { workspace, calls } = setUp({ candidates: [{ ...pi, runtime: { name: "pi", where: "wsl", distro: "Ubuntu" } }], dispatchPool: "local:8800" });
+  const job = await jobs.wait(jobs.start({ task: "x", workspace }).id, 20);
+
+  const claim = calls().find((c) => c.tool === "claim_capacity").arguments;
+  assert.equal(claim.where, "wsl");
+  assert.equal(claim.distro, "Ubuntu");
+  assert.equal(job.status, "failed");
+  assert.match(job.skipped[0].reason, /leased pool openrouter:free for a dispatch on pool local:8800/);
+  assert.equal(released(calls).outcome, "cancelled");
+});
+
+test("an Antigravity report cut to fit keeps its answer and stays within 8 KB, a large modify change included", () => {
+  const files = Array.from({ length: 120 }, (_, i) => ({ status: "M", path: "src/file" + i + ".cs" }));
+  const job = { job_id: "j1", status: "completed", answer: "the answer", counters: {}, logs: { events: "/x" },
+    worktree: { path: "/w", branch: "b", review: "git diff", discard: "git worktree remove", files, commits: files.map((f) => f.path), diff_stat: files.map((f) => " " + f.path + " | 3 +++").join("\n") } };
+  for (const result of [job, { ended: [job, { ...job, job_id: "j2", worktree: undefined, answer: "b".repeat(12000) }], running: [] }]) {
+    const fitted = report.fitLimit(result, 8000);
+    assert.ok(Buffer.byteLength(JSON.stringify(fitted), "utf8") <= 8000);
+    const reports = fitted.ended || [fitted];
+    assert.equal(reports[0].answer, "the answer", "a short answer is never cut for the sake of the change list");
+    assert.equal(reports[0].worktree.review, "git diff");
+    if (fitted.ended) assert.ok(reports[1].answer.length > 1000 && reports[1].answer_truncated, "each ended job keeps a share of its answer");
+  }
+});
+
+test("Antigravity text written before a tool call is not taken as the final answer", async () => {
+  const { readerFor } = await import("../scripts/lib/agents.mjs");
+  const reader = readerFor("antigravity", "j1");
+  reader.feed({ event: "step_update", step_update: { step_index: 1, step_type: "agent_response", state: "DONE", text_delta: "Let me read the file first." } });
+  reader.feed({ event: "step_update", step_update: { step_index: 2, step_type: "tool", state: "DONE", tool_info: { name: "read_file", parameters: { Path: "a.txt" }, output: "x" } } });
+  reader.feed({ event: "result", result: { status: "SUCCESS", response: "" } });
+  assert.equal(reader.outcome(), "failed");
+  assert.match(reader.incomplete(), /without a final answer/);
 });

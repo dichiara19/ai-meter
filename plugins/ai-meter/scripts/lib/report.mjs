@@ -205,56 +205,96 @@ function secondsBetween(start, end) {
 
 const jsonBytes = (value) => Buffer.byteLength(JSON.stringify(value), "utf8");
 
+/** Fields of a job report a coordinator needs to act on, whatever else is cut. */
+const ESSENTIAL = ["job_id", "status", "mode", "candidate", "created_at", "ended_at", "duration_seconds", "error", "next", "wait_command", "reused", "client_request_id", "counters", "plan", "next_step", "logs"];
+
+/** A modify task's worktree in a few fields: where it is and the commands to review or discard it, with counts for the rest. */
+function shortWorktree(worktree) {
+  if (!worktree || typeof worktree !== "object") return worktree;
+  const { files, commits, diff_stat, ...rest } = worktree;
+  return {
+    ...rest,
+    ...(Array.isArray(files) ? { files: files.slice(0, 20), ...(files.length > 20 ? { more_files_left_out: files.length - 20 } : {}) } : {}),
+    ...(Array.isArray(commits) ? { commits_count: commits.length } : {}),
+    ...(typeof diff_stat === "string" ? { diff_stat: diff_stat.split("\n").slice(-1)[0] } : {}),
+  };
+}
+
+/** A job report cut to what fits in limitBytes: verbose parts go first, then the answer is trimmed to the room left. */
+function fitReport(report, limitBytes) {
+  const out = { ...report };
+  const fits = () => jsonBytes(out) <= limitBytes;
+  for (const key of ["notes", "excluded", "runtimes", "estimated", "budget", "secret_files_left_out"]) {
+    if (fits()) return out;
+    if (out[key] !== undefined) {
+      delete out[key];
+      out.result_truncated = true;
+    }
+  }
+  if (!fits() && Array.isArray(out.skipped)) {
+    out.skipped_count = out.skipped.length;
+    delete out.skipped;
+    out.result_truncated = true;
+  }
+  if (!fits() && out.activity) {
+    out.activity = { tool_calls: out.activity.tool_calls, failed_calls: out.activity.failed_calls, files_written: (out.activity.files_written || []).slice(0, 20), activity_truncated: true };
+    out.result_truncated = true;
+  }
+  if (!fits() && out.worktree) {
+    out.worktree = shortWorktree(out.worktree);
+    out.result_truncated = true;
+  }
+  if (!fits() && typeof out.answer === "string") {
+    out.result_truncated = true;
+    out.answer_truncated = true;
+    out.answer = trimToBytes(out.answer, Math.max(0, limitBytes - jsonBytes({ ...out, answer: "" }) - 16));
+  }
+  if (fits()) return out;
+  // Still too large: only the essential fields, the worktree's location and commands, and as much answer as fits.
+  const minimal = { result_truncated: true };
+  for (const key of ESSENTIAL) if (out[key] !== undefined) minimal[key] = out[key];
+  if (out.worktree) minimal.worktree = { path: out.worktree.path, branch: out.worktree.branch, review: out.worktree.review, discard: out.worktree.discard };
+  if (typeof minimal.error === "string") minimal.error = trimToBytes(minimal.error, 600);
+  if (typeof out.answer === "string") {
+    minimal.answer_truncated = true;
+    minimal.answer = trimToBytes(out.answer, Math.max(0, limitBytes - jsonBytes({ ...minimal, answer: "" }) - 16));
+  }
+  return minimal;
+}
+
 /**
  * Shorten an MCP tool result so its compact JSON stays within limitBytes, for hosts that cap inline MCP results
- * (Antigravity CLI cuts inline results near 10 KB, so the server targets 8 KB). Essential fields (job_id, status,
- * candidate, error, next, wait_command, counters, worktree commands, logs) stay; verbose fields are trimmed in order
- * of expendability and the report states what was cut and where the full details live.
+ * (Antigravity CLI cuts inline results near 10 KB, so the server targets 8 KB). Each report keeps the fields a
+ * coordinator acts on and as much of its answer as fits; what was cut is marked (result_truncated), and the full report
+ * stays in job.json beside logs.events. The result is guaranteed to fit, down to a last resort of ids and statuses.
  */
 export function fitLimit(result, limitBytes = 8000) {
   if (!result || typeof result !== "object" || jsonBytes(result) <= limitBytes) return result;
-  const out = structuredClone(result);
+  let out = structuredClone(result);
   const fits = () => jsonBytes(out) <= limitBytes;
+  const note = "Shortened to fit the client's inline limit; the full report is in job.json beside logs.events.";
 
-  if (Array.isArray(out.ended) && !fits()) {
-    out.ended = out.ended.map((item) => {
-      if (!item || typeof item !== "object") return item;
-      const { answer, activity, skipped, excluded, notes, ...keep } = item;
-      return { ...keep, result_truncated: true };
-    });
-    out.result_truncated = true;
-    out.full_report_note = "Ended job reports were shortened to fit the client's inline limit; call delegate_result for each job_id or read job.json beside logs.events.";
+  if (Array.isArray(out.ended_jobs) && !fits()) {
+    out.ended_jobs = out.ended_jobs.map(({ job_id, status }) => ({ job_id, status }));
   }
-
   if (typeof out.job_id === "string" && !fits()) {
-    delete out.notes;
-    if (!fits() && Array.isArray(out.skipped)) {
-      out.skipped_count = out.skipped.length;
-      delete out.skipped;
-    }
-    if (!fits() && out.activity) {
-      out.activity = {
-        tool_calls: out.activity.tool_calls,
-        failed_calls: out.activity.failed_calls,
-        files_written: (out.activity.files_written || []).slice(0, 20),
-        activity_truncated: true,
-      };
-    }
-    if (!fits() && typeof out.answer === "string") {
-      out.result_truncated = true;
-      out.answer_truncated = true;
-      out.full_report_note = "Report shortened to fit the client's inline limit; full details are in job.json beside logs.events.";
-      const overhead = jsonBytes({ ...out, answer: "" });
-      const room = Math.max(0, limitBytes - overhead - 16);
-      out.answer = trimToBytes(out.answer, room);
-    }
+    // The room left beside the list of other ended jobs, which stays outside the report being cut.
+    const { ended_jobs, ended_jobs_note, ...own } = out;
+    const beside = ended_jobs ? { ended_jobs, ended_jobs_note } : {};
+    // Room is kept for the note that says where the full report is.
+    out = { ...fitReport(own, Math.max(1000, limitBytes - jsonBytes(beside) - jsonBytes({ full_report_note: note }))), ...beside };
+    if (out.result_truncated) out.full_report_note = note;
   }
-
+  if (Array.isArray(out.ended) && out.ended.length && !fits()) {
+    // Each ended job gets an equal share of the room, its answer included.
+    const rest = jsonBytes({ ...out, ended: [] });
+    const share = Math.max(600, Math.floor((limitBytes - rest - jsonBytes({ full_report_note: note, result_truncated: true })) / out.ended.length) - 8);
+    out.ended = out.ended.map((item) => (item && typeof item === "object" ? fitReport(item, share) : item));
+    out.result_truncated = true;
+    out.full_report_note = note;
+  }
   if (Array.isArray(out.candidates) && !fits()) {
-    for (const list of [out.candidates, out.best_effort]) {
-      if (!Array.isArray(list)) continue;
-      for (const item of list) delete item.why;
-    }
+    for (const list of [out.candidates, out.best_effort]) if (Array.isArray(list)) for (const item of list) delete item.why;
     for (const key of ["best_effort", "candidates"]) {
       if (fits() || !Array.isArray(out[key])) continue;
       const total = out[key].length;
@@ -265,12 +305,18 @@ export function fitLimit(result, limitBytes = 8000) {
       }
     }
   }
-
   if (!fits() && Array.isArray(out.excluded)) {
     out.excluded = out.excluded.map(({ models, ...rest }) => rest);
     out.result_truncated = true;
   }
-  return out;
+  if (fits()) return out;
+  // Last resort: ids and statuses only, never more than the limit.
+  const brief = (item) => (item && typeof item === "object" ? { job_id: item.job_id, status: item.status } : item);
+  const last = { result_truncated: true, full_report_note: note };
+  for (const key of ["job_id", "status", "next", "wait_command"]) if (out[key] !== undefined) last[key] = out[key];
+  for (const key of ["ended", "running", "jobs", "ended_jobs"]) if (Array.isArray(out[key])) last[key] = out[key].map(brief);
+  if (Array.isArray(out.candidates)) last.candidates_count = out.candidates.length;
+  return jsonBytes(last) <= limitBytes ? last : { result_truncated: true, full_report_note: note, ...(out.job_id ? { job_id: out.job_id, status: out.status } : {}) };
 }
 
 /** Trim a string so its JSON-encoded UTF-8 size stays at or below maxBytes. */

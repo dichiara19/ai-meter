@@ -40,6 +40,8 @@ const tools = {
     if (error) return { error };
     if ((scenario.unsupported || []).includes(args.runtime + "@" + args.where)) return { supported: false, reason: "not verified here", runtime: args.runtime, where: args.where };
     return {
+      // dispatchPool: the pool AI Meter names for the dispatch, to test a lease taken on another pool.
+      ...(scenario.dispatchPool ? { pool: scenario.dispatchPool } : {}),
       supported: true,
       runtime: args.runtime,
       where: args.where,

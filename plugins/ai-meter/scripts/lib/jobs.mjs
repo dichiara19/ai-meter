@@ -218,15 +218,18 @@ export function list(limit = 20) {
 const requestFile = (key) => join(requests(), createHash("sha256").update(key).digest("hex") + ".json");
 
 /**
- * The job an earlier call with this idempotency key started, marked reused, or null when the key is new. A key whose
- * job never appeared (the call that claimed it failed before saving the job) is given up after a few seconds, so that
- * the key can be used again. Throws when the key was used for a different task.
+ * The job an earlier call with this idempotency key started, marked reused, or null when the key is new. A claim whose
+ * job has not appeared yet belongs to a call still starting it: it is waited for a few seconds and never taken over
+ * while the process that made it lives, since that call may still publish its job (a second start would run the task
+ * twice). Only a claim whose owner has exited without publishing is given up, so the key can be used again. Throws when
+ * the key was used for a different task, or when its owner is still starting the job.
  */
 function requested(key, fingerprint) {
   const file = requestFile(key);
+  let claim = null;
   for (let attempt = 0; attempt < 25; attempt++) {
     if (!existsSync(file)) return null;
-    let claim = null;
+    claim = null;
     try {
       claim = JSON.parse(readFileSync(file, "utf8"));
     } catch {
@@ -236,6 +239,9 @@ function requested(key, fingerprint) {
     if (claim && existsSync(join(folderOf(claim.job_id), "job.json"))) return { ...view(load(claim.job_id)), reused: true };
     sleepSync(200);
   }
+  // A claim never readable is one whose writer died mid-write only once it is old; until then it may still be written.
+  const abandoned = claim ? !alive(claim.owner_pid) : Date.now() - statSync(file).mtimeMs > 60000;
+  if (!abandoned) throw new Error(`client_request_id "${key}" belongs to a call that is still starting its job. Try again with the same key.`);
   rmSync(file, { force: true });
   return null;
 }
@@ -245,7 +251,7 @@ function claimRequest(key, fingerprint, id) {
   mkdirSync(requests(), { recursive: true });
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
-      writeFileSync(requestFile(key), JSON.stringify({ job_id: id, fingerprint }), { flag: "wx" });
+      writeFileSync(requestFile(key), JSON.stringify({ job_id: id, fingerprint, owner_pid: process.pid }), { flag: "wx" });
       return null;
     } catch (error) {
       if (error.code !== "EEXIST") throw error;
@@ -476,11 +482,19 @@ async function choose(job, signal) {
       }
       // managed: true names the managed copy in the claim too: AI Meter takes a call without it for the user's own agent.
       const lease = await meter.call("claim_capacity", {
-        service: c.service, model: c.model, runtime: c.runtime.name, ...(which.managed ? { managed: true } : {}), client: job.client, ttl_seconds: job.timeout_seconds + 120, ...coordinator,
+        service: c.service, model: c.model, runtime: c.runtime.name, where: which.where, ...pick(which, ["distro"]), ...(which.managed ? { managed: true } : {}),
+        client: job.client, ttl_seconds: job.timeout_seconds + 120, ...coordinator,
       });
       if (lease.refused) {
         refusedPools.add(c.pool);
         job.skipped.push({ ...which, reason: "pool " + c.pool + " has no room: " + (lease.headroom?.blocking?.reason || "full") });
+        continue;
+      }
+      // The slot must be the one the agent will use: a local model's pool is its server, and the same model id can be
+      // served on another port to an agent in another place or distribution.
+      if (lease.pool && plan.pool && lease.pool !== plan.pool) {
+        await meter.call("release_capacity", { lease_id: lease.lease_id, outcome: "cancelled", requests: 0 });
+        job.skipped.push({ ...which, reason: "AI Meter leased pool " + lease.pool + " for a dispatch on pool " + plan.pool });
         continue;
       }
       // A free-tier model is priced: without a budget to stop at, the agent's first request would end the task.

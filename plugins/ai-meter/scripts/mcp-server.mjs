@@ -145,13 +145,10 @@ function nextFor(job, running = [job]) {
   return `When no other work is left, call delegate_wait with job_ids ["${job.id}"]; it returns as soon as the job ends. Do not sleep or call delegate_result in a loop.`;
 }
 
-/** A job's report as this server returns it: an ended one counts as read; a running one says what to do next. */
+/** A job's report as this server returns it: a running one says what to do next. */
 function reportOf(job) {
   const result = report.full(job, jobs.root());
-  if (jobs.hasEnded(job)) {
-    jobs.markDelivered(job.id);
-    return result;
-  }
+  if (jobs.hasEnded(job)) return result;
   return { ...result, next: nextFor(job), wait_command: [process.execPath, cli, "wait", job.id].map(quoted).join(" ") };
 }
 
@@ -202,6 +199,19 @@ function withEndedJobs(result, session) {
   return { ...result, ended_jobs: ended.map(report.brief), ended_jobs_note: "These delegated jobs ended. Read each report with delegate_result." };
 }
 
+/** The answer's ended jobs whose report it carries: they count as read once it has been written (answer). */
+const DELIVERS = Symbol("delivers");
+
+/**
+ * The ended jobs whose report an answer carries whole. A report shortened to fit the client stays unread, so that it is
+ * listed again, unless it is delegate_result's own answer: that is the fullest report the client can take.
+ */
+function delivered(tool, result) {
+  if (!["delegate", "delegate_result", "delegate_wait", "delegate_cancel"].includes(tool)) return [];
+  const whole = (r) => r && typeof r.job_id === "string" && jobs.hasEnded(r) && (tool === "delegate_result" || !r.result_truncated);
+  return [result, ...(Array.isArray(result.ended) ? result.ended : [])].filter(whole).map((r) => r.job_id);
+}
+
 async function handle(message) {
   const { id, method, params } = message;
   switch (method) {
@@ -226,7 +236,7 @@ async function handle(message) {
         const agy = isAntigravity(client);
         const result = agy ? report.fitLimit(raw, ANTIGRAVITY_RESULT_LIMIT) : raw;
         const text = agy ? JSON.stringify(result) : JSON.stringify(result, null, 2);
-        return { content: [{ type: "text", text }], structuredContent: result };
+        return { content: [{ type: "text", text }], structuredContent: result, [DELIVERS]: delivered(params.name, result) };
       } catch (error) {
         return { content: [{ type: "text", text: error.message }], isError: true };
       }
@@ -236,7 +246,7 @@ async function handle(message) {
   }
 }
 
-const send = (message) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...message }) + "\n");
+const send = (message, written) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...message }) + "\n", (error) => !error && written && written());
 
 /** Why a parsed line is not a request or notification this server can handle, or null when it is one. */
 function invalid(message) {
@@ -260,7 +270,8 @@ async function answer(line) {
   if (reason) return send({ id: typeof message?.id === "string" || typeof message?.id === "number" ? message.id : null, error: { code: -32600, message: reason } });
   try {
     const result = await handle(message);
-    if (message.id !== undefined && result !== undefined) send({ id: message.id, result });
+    // A report counts as read only once written to the client (the symbol key is left out of the JSON).
+    if (message.id !== undefined && result !== undefined) send({ id: message.id, result }, () => (result[DELIVERS] || []).forEach(jobs.markDelivered));
   } catch (error) {
     if (message.id !== undefined) send({ id: message.id, error: { code: error.code || -32603, message: error.message } });
   }
