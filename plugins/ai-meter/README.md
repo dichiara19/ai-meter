@@ -160,7 +160,7 @@ For the same model, the agent with the smaller fixed cost per request comes firs
 - **Two consents.** Turn the plan on in AI Meter's Settings › MCP › Subscription plans (off by default), and the coordinator asks you before passing `allow_plan`.
 - **Never the coordinator's own plan.** The plugin tells AI Meter which service the coordinator runs on: Claude Code is `claude`, Codex is `openai`, from the client name; pass `coordinator` to say otherwise. That plan is excluded (`same_plan_as_coordinator`). Two accounts of one service count as the same plan.
 - **Your reserve.** A plan is used only while every window has more room than you keep for yourself: by default 40% of the 5-hour window and 25% of the weekly one, set in the same place. A reading older than 15 minutes, or none, means no plan task.
-- **Order.** Free models come first and the plan is the fallback, except when its room is about to be lost: a 5-hour window resetting within the hour, or a weekly one within a day.
+- **Order.** Local and free models come first and the plan is the fallback; a plan whose room is about to be lost (a 5-hour window resetting within the hour, or a weekly one within a day) comes before other plans.
 - **The pay-as-you-go guard**, each layer enough on its own for what it covers:
   - AI Meter leaves a plan out while Claude's extra usage is on, or Codex has credits it would spend past the plan, and when it cannot see a plan sign-in;
   - the agent starts from a clean environment: only the system folders, the home and a PATH. No API key, base URL or session variable of the coordinator reaches it (`scripts/lib/plan.mjs`);

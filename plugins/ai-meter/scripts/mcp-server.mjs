@@ -44,7 +44,7 @@ const freeTier = (verb) => ({
 });
 const plan = (verb) => ({
   type: "boolean",
-  description: verb + " a coding agent on one of the user's subscription plans, never pay-as-you-go: Codex on the ChatGPT plan, Claude Code on the Claude plan, each with its own sign-in, only for plans the user allowed in AI Meter's Settings and never the plan this coordinator runs on. Free models come first unless a plan's room is about to be lost at a reset. Only with the user's agreement. Default false.",
+  description: verb + " a coding agent on one of the user's subscription plans, never pay-as-you-go: Codex on the ChatGPT plan, Claude Code on the Claude plan, each with its own sign-in, only for plans the user allowed in AI Meter's Settings and never the plan this coordinator runs on. Local and free models come first; a plan whose room is about to be lost at a reset comes before other plans. Only with the user's agreement. Default false.",
 });
 const coordinator = text("The service this coordinator runs on (claude or openai), when it is not Claude Code or Codex on its own plan: its plan is never used. Known from the client by default.");
 const bestEffort = (verb) => ({
