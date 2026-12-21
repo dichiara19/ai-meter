@@ -46,7 +46,8 @@ The coordinator calls these tools of the `ai-meter-delegate` server:
 
 | Tool | What it does |
 |---|---|
-| `delegate` | Starts a background job and returns its id. Takes `task`, `workspace` (absolute path), `mode`, and optionally `service`, `model`, `runtime`, `where`, `distro`, `managed`, `min_context`, `allow_best_effort`, `allow_free_tier`, `allow_plan`, `coordinator`, `cost_policy`, `timeout_seconds` (default 1200, at most 7000) and `wait_seconds` (at most 50) |
+| `delegate` | Starts a background job and returns its id. Takes `task`, `workspace` (absolute path), `mode`, and optionally `service`, `model`, `runtime`, `where`, `distro`, `managed`, `min_context`, `allow_best_effort`, `allow_free_tier`, `allow_plan`, `coordinator`, `cost_policy`, `timeout_seconds` (default 1200, at most 7000), `wait_seconds` (at most 50) and `client_request_id`, an idempotency key: a call that repeats one returns the job already started (`reused: true`), and one reused for a different task is refused |
+| `delegate_wait` | Waits up to 50 s for any of up to four jobs to end, and returns the ended ones with their reports |
 | `delegate_result` | The job's report: status and `duration_seconds`, the agent's answer, what the agent did (`activity`), requests, tokens and price, the change made by a `modify` task, AI Meter's `warnings`, and the candidates that were skipped and why (see *The report*) |
 | `delegate_status` | The latest jobs |
 | `delegate_cancel` | Stops the agent and releases the lease |
@@ -69,6 +70,12 @@ A job runs in its own worker process, so it outlives the call that started it.
 - **Cancelling** stops whatever is in progress. The agent is stopped with its children: `taskkill /T /F` on Windows, which also ends an agent started in WSL through `wsl.exe`; elsewhere `SIGINT` to the agent's own process group, then `SIGKILL`. On Linux the group is also ended when the agent exits. On Windows, processes an agent leaves behind after exiting on its own are not tracked.
 - **A worker that dies** leaves its job to the next `delegate_result` or `delegate_cancel` for it, which stops the agent, removes the snapshot, releases the lease and saves the end.
 - **Limits:** at most 4 jobs at once; event lines up to 4 MiB (longer ones are dropped and counted in `dropped_lines`); 64 MiB of events per job, past which the agent is stopped; 1 MiB of error output kept. The plugin's MCP server refuses request lines over 1 MiB and malformed requests with a JSON-RPC error, and goes on.
+
+**Following a job without polling.** The design follows T3 Code's `delegate_task` ([plan](../../docs/plans/t3-style-delegation.md)).
+- **A job still running.** Its report carries `next`, which says what the coordinator does instead of asking again, and `wait_command`, a shell command (`node delegate.mjs wait <job>`) that ends when the job does and prints its report.
+- **Claude Code** runs that command in the background, and wakes when it ends.
+- **Other coordinators** are told to call `delegate_wait` once they have no other work left.
+- **Reports not yet read.** Each MCP server is one coordinator's session. Every answer lists in `ended_jobs` the session's jobs that ended and whose report the coordinator has not read yet. A report of an ended job counts as read once a tool or the wait command returns it.
 
 **The report** (`delegate_result`, and `delegate` when the job ends within `wait_seconds`) is meant to let the coordinator judge the result without opening the logs.
 - `status`, `error` (only when the job did not complete) and `duration_seconds`, from the job's creation to its end. When the agent's events do not say why it failed, as when Pi exits without a key, `error` adds its exit code and the last line of its error output, such as "No API key found for openrouter.".
@@ -155,7 +162,7 @@ For the same model, the agent with the smaller fixed cost per request comes firs
 
 ## What the coordinators show
 
-- **Claude Code.** The skill loads as `ai-meter:delegate`; each tool call appears as an MCP call to `ai-meter-delegate` with its arguments, and its JSON result. A job in the background is not shown until the coordinator asks for it with `delegate_status` or `delegate_result`.
+- **Claude Code.** The skill loads as `ai-meter:delegate`; each tool call appears as an MCP call to `ai-meter-delegate` with its arguments, and its JSON result. A job in the background shows as the background command running `wait_command`, when the coordinator follows `next`; otherwise not until it reads `delegate_result` or `delegate_wait`.
 - **Codex.** `codex mcp list` shows `ai-meter-delegate` from the plugin's cache folder. Tool calls appear as MCP calls in the session.
 
 Checked with Claude Code 2.1.316 run headless (`claude -p`) and with Codex 0.163.0's plugin and MCP listings. The interactive screens of both were not observed yet.
@@ -199,4 +206,4 @@ Measured on 2026-11-02 with Claude Code 2.1.316 on Sonnet 5.5 as coordinator, in
 node --test plugins/ai-meter/tests/delegate.test.mjs plugins/ai-meter/tests/plan.test.mjs plugins/ai-meter/tests/shell.test.mjs
 ```
 
-The tests use a fake AI Meter (`tests/fixtures/fake-meter.mjs`, through `AI_METER_RELAY`) and fake Pi and OpenCode agents. Claude Code and Codex replay runs recorded live on a plan (`tests/fixtures/claude-plan.jsonl`, `codex-plan.jsonl`, trimmed, with no personal data). `AI_METER_JOBS` moves the jobs folder. `scripts/delegate.mjs` offers the same operations from a terminal (`start`, `result`, `status`, `cancel`, `candidates`).
+The tests use a fake AI Meter (`tests/fixtures/fake-meter.mjs`, through `AI_METER_RELAY`) and fake Pi and OpenCode agents. Claude Code and Codex replay runs recorded live on a plan (`tests/fixtures/claude-plan.jsonl`, `codex-plan.jsonl`, trimmed, with no personal data). `AI_METER_JOBS` moves the jobs folder. `scripts/delegate.mjs` offers the same operations from a terminal (`start`, `result`, `status`, `cancel`, `wait`, `candidates`).

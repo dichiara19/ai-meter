@@ -26,6 +26,8 @@ export function brief(job) {
 export function full(job, jobsFolder) {
   const report = { ...brief(job), workspace: job.workspace, client: job.client, from: job.from, timeout_seconds: job.timeout_seconds };
   if (job.coordinator) report.coordinator = job.coordinator;
+  if (job.client_request_id) report.client_request_id = job.client_request_id;
+  if (job.reused) report.reused = true;   // An earlier call with the same client_request_id started this job.
   if (job.plan) report.plan = drewFrom(job);
   if (job.summary) {
     const { answer, answer_truncated, activity, plan_after, ...counters } = job.summary;

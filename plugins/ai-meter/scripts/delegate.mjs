@@ -7,6 +7,9 @@
 //   node delegate.mjs result <job> [--wait <seconds>]
 //   node delegate.mjs status
 //   node delegate.mjs cancel <job>
+//   node delegate.mjs wait <job>... [--timeout <seconds>]               ends as soon as one of the jobs ends, with
+//                                                                        their reports; for a coordinator that wakes
+//                                                                        when a background command ends
 //   node delegate.mjs candidates [--service s] [--include-best-effort true] [--include-free-tier true]
 //   node delegate.mjs run-job <job>                                       the worker; not for direct use
 //
@@ -52,10 +55,18 @@ async function main() {
       return { jobs: jobs.list().map(report.brief) };
     case "cancel":
       return report.full(await jobs.cancel(positional[0]), jobs.root());
+    case "wait": {
+      if (!positional.length) throw new Error("wait needs one or more job ids.");
+      // Without --timeout it waits as long as a job can last: every job ends by its own timeout at the latest.
+      const found = await jobs.waitAny(positional, Number(named.timeout) || jobs.MAXIMUM_TIMEOUT_SECONDS + 600);
+      const ended = found.filter(jobs.hasEnded);
+      for (const job of ended) jobs.markDelivered(job.id);
+      return { ended: ended.map((job) => report.full(job, jobs.root())), running: found.filter((job) => !jobs.hasEnded(job)).map(report.brief) };
+    }
     case "candidates":
       return report.candidates(await withMeter((meter) => meter.call("list_candidates", { tools: true, ...named })));
     default:
-      throw new Error("Commands: start, result, status, cancel, candidates.");
+      throw new Error("Commands: start, result, status, cancel, wait, candidates.");
   }
 }
 

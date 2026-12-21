@@ -5,7 +5,16 @@
 //
 // The server may run in the plugin's folder (Codex) or the project's (Claude Code), so every tool that works on files
 // takes the folder explicitly.
+//
+// The coordinator is never asked to poll (the design follows T3 Code's delegate_task, docs/plans/t3-style-delegation.md):
+// a report of a job still running carries next, what to do instead, and wait_command, a command that ends when the job
+// does and prints its report, for coordinators that wake when a background command ends. Each server is one
+// coordinator's session: the jobs it started carry its session id, and every answer lists those that ended and whose
+// report the coordinator has not read yet (ended_jobs). A report of an ended job counts as read.
 
+import { randomUUID } from "node:crypto";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import * as jobs from "./lib/jobs.mjs";
 import { place, withMeter } from "./lib/meter.mjs";
 import { coordinatorOf } from "./lib/plan.mjs";
@@ -15,6 +24,8 @@ import { VERSION } from "./lib/version.mjs";
 const MAXIMUM_WAIT_SECONDS = 50;   // Codex gives an MCP call 60 s by default.
 const REQUEST_LIMIT_CHARACTERS = 1024 * 1024;   // A task is text; a longer line is refused, and the server goes on.
 let client = "unknown";
+const session = randomUUID();
+const cli = join(dirname(fileURLToPath(import.meta.url)), "delegate.mjs");
 
 const text = (description) => ({ type: "string", description });
 const integer = (description) => ({ type: "integer", description });
@@ -66,15 +77,25 @@ const TOOLS = [
         allow_plan: plan("Also use"),
         coordinator,
         timeout_seconds: integer(`Stop the agent after this long: default ${jobs.DEFAULT_TIMEOUT_SECONDS}, at most ${jobs.MAXIMUM_TIMEOUT_SECONDS}.`),
-        wait_seconds: waitSeconds,
+        wait_seconds: integer(`Seconds to wait for the job to end before answering, at most ${MAXIMUM_WAIT_SECONDS} (default 0). Only when this turn needs the result.`),
+        client_request_id: text("Idempotency key, at most 256 characters. Reuse it to retry the same call: it returns the job already started. A new task needs a new key."),
       },
       required: ["task", "workspace"],
     },
   },
   {
     name: "delegate_result",
-    description: "A delegated job's report: status and duration, the plan window a plan task drew on (plan, plan_after), the agent's answer, what the agent did (activity: its tool calls, files written, commands and their results, to check the answer against), requests and tokens, the change made by a modify task, and why candidates were skipped.",
+    description: "A delegated job's report: status and duration, the plan window a plan task drew on (plan, plan_after), the agent's answer, what the agent did (activity: its tool calls, files written, commands and their results, to check the answer against), requests and tokens, the change made by a modify task, and why candidates were skipped. On a running job, follow next instead of calling it again.",
     inputSchema: { type: "object", properties: { job_id: text("The job from delegate."), wait_seconds: waitSeconds }, required: ["job_id"] },
+  },
+  {
+    name: "delegate_wait",
+    description: `Wait up to ${MAXIMUM_WAIT_SECONDS} s for any of these jobs to end. Ended ones come with their full report. Only when you have no other work and cannot run wait_command in the background.`,
+    inputSchema: {
+      type: "object",
+      properties: { job_ids: { type: "array", items: { type: "string" }, minItems: 1, maxItems: jobs.MAXIMUM_ACTIVE_JOBS, description: "The jobs to wait for." }, wait_seconds: integer(`At most ${MAXIMUM_WAIT_SECONDS} (default ${MAXIMUM_WAIT_SECONDS}).`) },
+      required: ["job_ids"],
+    },
   },
   {
     name: "delegate_status",
@@ -93,19 +114,59 @@ const TOOLS = [
   },
 ];
 
+/** How long a wait may last: the seconds asked for, within 0 and the most an MCP call can hold. */
+const seconds = (value, fallback = 0) => Math.min(Math.max(value === undefined || value === null ? fallback : Number(value) || 0, 0), MAXIMUM_WAIT_SECONDS);
+
+/** A single-quoted word for a POSIX shell: Claude Code's Bash tool, Git Bash on Windows, and Antigravity's shell. */
+const quoted = (word) => "'" + String(word).replace(/'/g, "'\\''") + "'";
+
+/**
+ * What a coordinator should do while a job runs, by client. Claude Code wakes when a background command ends; so,
+ * by T3 Code's adapter, does Antigravity CLI. Other clients have no wake this server can use, so they wait in bounded
+ * calls once they have nothing else to do.
+ */
+function nextFor(job) {
+  const name = client.toLowerCase();
+  if (name.startsWith("claude") || name.includes("antigravity") || name.includes("agy")) {
+    return "Run wait_command as a background command (Claude Code: Bash with run_in_background). It ends when the job does and prints its report, which wakes you. Then continue other work or end your turn. Do not call delegate_result or delegate_wait in a loop, and do not sleep.";
+  }
+  return `When no other work is left, call delegate_wait with job_ids ["${job.id}"]; it returns as soon as the job ends. Do not sleep or call delegate_result in a loop.`;
+}
+
+/** A job's report as this server returns it: an ended one counts as read; a running one says what to do next. */
+function reportOf(job) {
+  const result = report.full(job, jobs.root());
+  if (jobs.hasEnded(job)) {
+    jobs.markDelivered(job.id);
+    return result;
+  }
+  return { ...result, next: nextFor(job), wait_command: [process.execPath, cli, "wait", job.id].map(quoted).join(" ") };
+}
+
 async function call(name, args) {
-  const wait = Math.min(Math.max(Number(args.wait_seconds) || 0, 0), MAXIMUM_WAIT_SECONDS);
+  const wait = seconds(args.wait_seconds);
   switch (name) {
     case "delegate": {
-      const job = jobs.start({ ...args, client });
-      return report.full(await jobs.wait(job.id, wait), jobs.root());
+      const job = jobs.start({ ...args, client, session });
+      return { ...reportOf(await jobs.wait(job.id, wait)), ...(job.reused ? { reused: true } : {}) };
     }
     case "delegate_result":
-      return report.full(await jobs.wait(args.job_id, wait), jobs.root());
+      return reportOf(await jobs.wait(args.job_id, wait));
+    case "delegate_wait": {
+      const ids = Array.isArray(args.job_ids) ? args.job_ids : [];
+      if (!ids.length || ids.length > jobs.MAXIMUM_ACTIVE_JOBS) throw new Error(`job_ids needs 1 to ${jobs.MAXIMUM_ACTIVE_JOBS} job ids.`);
+      const found = await jobs.waitAny(ids, seconds(args.wait_seconds, MAXIMUM_WAIT_SECONDS));
+      const running = found.filter((job) => !jobs.hasEnded(job));
+      return {
+        ended: found.filter(jobs.hasEnded).map(reportOf),
+        running: running.map(report.brief),
+        ...(running.length ? { next: nextFor(running[0]) } : {}),
+      };
+    }
     case "delegate_status":
       return { jobs: jobs.list(Number(args.limit) || 10).map(report.brief) };
     case "delegate_cancel":
-      return report.full(await jobs.cancel(args.job_id), jobs.root());
+      return reportOf(await jobs.cancel(args.job_id));
     case "delegate_candidates": {
       const from = place();
       const own = args.coordinator || coordinatorOf(client);
@@ -114,6 +175,17 @@ async function call(name, args) {
     default:
       throw new Error("Unknown tool: " + name);
   }
+}
+
+/**
+ * Every answer lists this session's jobs that ended and whose report the coordinator has not read, apart from those
+ * the answer itself reports, so that an end is seen at the next call of any tool even without a wake.
+ */
+function withEndedJobs(result) {
+  const shown = new Set([result.job_id, ...(result.ended || []), ...(result.jobs || [])].map((r) => r?.job_id ?? r).filter(Boolean));
+  const ended = jobs.undelivered(session).filter((job) => !shown.has(job.id));
+  if (!ended.length) return result;
+  return { ...result, ended_jobs: ended.map(report.brief), ended_jobs_note: "These delegated jobs ended. Read each report with delegate_result." };
 }
 
 async function handle(message) {
@@ -132,7 +204,7 @@ async function handle(message) {
       return { tools: TOOLS };
     case "tools/call":
       try {
-        const result = await call(params.name, params.arguments || {});
+        const result = withEndedJobs(await call(params.name, params.arguments || {}));
         return { content: [{ type: "text", text: JSON.stringify(result, null, 2) }], structuredContent: result };
       } catch (error) {
         return { content: [{ type: "text", text: error.message }], isError: true };

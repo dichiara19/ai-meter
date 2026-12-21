@@ -35,8 +35,13 @@ The task, and every file the agent reads, go to the provider of the chosen model
    - `workspace`: the absolute path of the repository root (the server may not run in it); it must be in a Git repository;
    - `mode`: `read_only` (default), or `modify` for a task that changes files;
    - optionally `model`, `runtime`, `where`, `managed`, `min_context`, `timeout_seconds`;
-   - `wait_seconds` up to 50, so that short tasks answer in the same call.
-3. **Follow it.** While `status` is `queued`, `starting` or `running`, call `delegate_result` with `wait_seconds: 50`. `delegate_status` lists recent jobs; `delegate_cancel` stops one, with the processes it started, and releases its lease. `timeout_seconds` covers the whole job, choosing the candidate included. At most four jobs run at once: a fifth is refused until one ends.
+   - `wait_seconds` up to 50, only when this turn needs the result;
+   - `client_request_id`, a key of your own for this task: if the call fails or its answer is lost, call again with the same key and you get the job already started, not a second one. A new task needs a new key.
+3. **Do not poll it.** A report of a job still running carries `next`, which says what to do, and `wait_command`. Follow `next`:
+   - in Claude Code, run `wait_command` with Bash and `run_in_background: true`. It ends when the job does and prints the report, which wakes you; meanwhile continue other work, or end your turn;
+   - where that is not offered, call `delegate_wait` with the job ids once you have no other work left. It returns as soon as one ends, after at most 50 s.
+
+   Never call `delegate_result` in a loop, and never sleep. Every answer of these tools lists in `ended_jobs` the jobs you started that ended and whose report you have not read: read each with `delegate_result`. `delegate_status` lists recent jobs; `delegate_cancel` stops one, with the processes it started, and releases its lease. `timeout_seconds` covers the whole job, choosing the candidate included. At most four jobs run at once: a fifth is refused until one ends.
 4. **Check the answer before using it.** `answer` is only the agent's own claim. A wrong but confident answer is common on small free models.
    - Check its claims against `activity`, which the plugin builds from the agent's tool events: `calls` (each tool call, its arguments in one line, and `failed`), `files_written`, and `commands` with `ok`, `exit_code` and `output_tail`, the end of the output. An answer that says tests pass needs a test command with `ok: true` and a passing result in its `output_tail`; one that says a file was changed needs that file in `files_written`. A claim with no matching call is unverified: say so, or check it yourself. No `activity` means the agent made no tool call.
    - Verify what matters against the code as well: `activity` shows that a command ran, not that it tested the right thing.

@@ -27,7 +27,7 @@
 // Folders of ended jobs are removed a week later, when another job starts.
 
 import { spawn, execFileSync } from "node:child_process";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { createWriteStream, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
@@ -54,7 +54,9 @@ const OWN_PROCESS_GROUP = process.platform !== "win32";
 export const root = () => process.env.AI_METER_JOBS || join(homedir(), ".aimeter", "jobs");
 const worktrees = () => join(dirname(root()), "worktrees");
 const snapshots = () => join(dirname(root()), "snapshots");
+const requests = () => join(dirname(root()), "requests");
 const folderOf = (id) => join(root(), id);
+const deliveredFile = (id) => join(folderOf(id), "delivered");
 
 export function load(id) {
   if (!/^[a-z0-9-]+$/.test(id || "")) throw new Error("Unknown job: " + id);
@@ -128,36 +130,27 @@ async function settle(id, endedAs = "failed") {
   return view(load(id));
 }
 
-/** Record a job and start its worker. options: task, workspace, mode, client, timeout_seconds and optional pins. */
+/**
+ * Record a job and start its worker. options: task, workspace, mode, client, timeout_seconds and optional pins;
+ * session, the MCP server's own id, so that the jobs its coordinator started can be told apart; client_request_id, an
+ * idempotency key: a call that repeats one returns the job the first call started (reused: true) instead of starting
+ * another, and a call that reuses one for a different task is refused.
+ */
 export function start(options) {
   if (!options.task || !options.task.trim()) throw new Error("task is empty.");
   if (!options.workspace || !existsSync(options.workspace)) throw new Error("workspace must be an existing folder: " + options.workspace);
   const mode = options.mode || "read_only";
   if (mode !== "read_only" && mode !== "modify") throw new Error("mode must be read_only or modify.");
+  const key = options.client_request_id ?? null;
+  if (key !== null && (typeof key !== "string" || !key.trim() || key.length > 256)) throw new Error("client_request_id must be a non-empty string of at most 256 characters.");
   const repository = repositoryOf(options.workspace);
   // Judged on the repository's root and the workspace's real path too, so that "." or a mapped drive in a WSL share is
   // recognised however the caller spells it (the managed Pi works on Windows folders only).
   const insideWsl = workspaceInsideWsl(options.workspace, { top: repository });
   const timeout = Math.min(Math.max(Number(options.timeout_seconds) || DEFAULT_TIMEOUT_SECONDS, 5), MAXIMUM_TIMEOUT_SECONDS);
-
-  prune();
-  const active = list(Infinity).filter((job) => !ENDED.has(job.status)).length;
-  if (active >= MAXIMUM_ACTIVE_JOBS) throw new Error(`${active} delegated tasks are still running, the most this plugin runs at once. Wait for one to end, or cancel one.`);
-
-  const id = "j" + Date.now().toString(36) + randomBytes(2).toString("hex");
-  mkdirSync(folderOf(id), { recursive: true });
-  writeFileSync(join(folderOf(id), "task.txt"), options.task);
   const from = place();
-  const job = {
-    id,
-    status: "queued",
-    created_at: new Date().toISOString(),
-    client: options.client || "unknown",
-    from,
-    // An agent in another WSL distribution cannot be started from this one (choose skips it).
-    ...(from === "wsl" && process.env.WSL_DISTRO_NAME ? { from_distro: process.env.WSL_DISTRO_NAME } : {}),
+  const request = {
     workspace: options.workspace,
-    ...(insideWsl ? { inside_wsl: true } : {}),
     mode,
     timeout_seconds: timeout,
     wanted: {
@@ -171,6 +164,36 @@ export function start(options) {
     // The service the coordinator runs on: AI Meter never offers its own plan. Said by the coordinator, or known from
     // the client that started the plugin (Claude Code, Codex).
     coordinator: options.coordinator || coordinatorOf(options.client) || null,
+  };
+  // What makes two calls the same task: everything the job is made from, the task text included.
+  const fingerprint = key === null ? null : createHash("sha256").update(JSON.stringify({ task: options.task, ...request })).digest("hex");
+  const earlier = key === null ? null : requested(key, fingerprint);
+  if (earlier) return earlier;
+
+  prune();
+  const active = list(Infinity).filter((job) => !ENDED.has(job.status)).length;
+  if (active >= MAXIMUM_ACTIVE_JOBS) throw new Error(`${active} delegated tasks are still running, the most this plugin runs at once. Wait for one to end, or cancel one.`);
+
+  const id = "j" + Date.now().toString(36) + randomBytes(2).toString("hex");
+  if (key !== null) {
+    // Claimed before the job exists, with an exclusive create, so that two calls racing with one key start one job.
+    const raced = claimRequest(key, fingerprint, id);
+    if (raced) return raced;
+  }
+  mkdirSync(folderOf(id), { recursive: true });
+  writeFileSync(join(folderOf(id), "task.txt"), options.task);
+  const job = {
+    id,
+    status: "queued",
+    created_at: new Date().toISOString(),
+    client: options.client || "unknown",
+    ...(options.session ? { session: options.session } : {}),
+    ...(key === null ? {} : { client_request_id: key }),
+    from,
+    // An agent in another WSL distribution cannot be started from this one (choose skips it).
+    ...(from === "wsl" && process.env.WSL_DISTRO_NAME ? { from_distro: process.env.WSL_DISTRO_NAME } : {}),
+    ...(insideWsl ? { inside_wsl: true } : {}),
+    ...request,
     skipped: [],
   };
   save(job);
@@ -190,6 +213,74 @@ export function list(limit = 20) {
     .map((name) => view(load(name)))
     .sort((a, b) => b.created_at.localeCompare(a.created_at))
     .slice(0, limit);
+}
+
+const requestFile = (key) => join(requests(), createHash("sha256").update(key).digest("hex") + ".json");
+
+/**
+ * The job an earlier call with this idempotency key started, marked reused, or null when the key is new. A key whose
+ * job never appeared (the call that claimed it failed before saving the job) is given up after a few seconds, so that
+ * the key can be used again. Throws when the key was used for a different task.
+ */
+function requested(key, fingerprint) {
+  const file = requestFile(key);
+  for (let attempt = 0; attempt < 25; attempt++) {
+    if (!existsSync(file)) return null;
+    let claim = null;
+    try {
+      claim = JSON.parse(readFileSync(file, "utf8"));
+    } catch {
+      // Being written by a call racing this one.
+    }
+    if (claim && claim.fingerprint !== fingerprint) throw new Error(`client_request_id "${key}" was used for a different task (job ${claim.job_id}). A new task needs a new key.`);
+    if (claim && existsSync(join(folderOf(claim.job_id), "job.json"))) return { ...view(load(claim.job_id)), reused: true };
+    sleepSync(200);
+  }
+  rmSync(file, { force: true });
+  return null;
+}
+
+/** Claim an idempotency key for job id. null once claimed; the earlier job when another call holds the key. */
+function claimRequest(key, fingerprint, id) {
+  mkdirSync(requests(), { recursive: true });
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      writeFileSync(requestFile(key), JSON.stringify({ job_id: id, fingerprint }), { flag: "wx" });
+      return null;
+    } catch (error) {
+      if (error.code !== "EEXIST") throw error;
+    }
+    const earlier = requested(key, fingerprint);
+    if (earlier) return earlier;
+  }
+  throw new Error(`client_request_id "${key}" is being used by another call. Try again.`);
+}
+
+/** Record that a job's ended report reached the coordinator. A file of its own: the worker may still save job.json. */
+export function markDelivered(id) {
+  if (!existsSync(deliveredFile(id))) writeFileSync(deliveredFile(id), new Date().toISOString());
+}
+
+/** The ended jobs of one MCP server's session whose report has not reached the coordinator yet, newest first. */
+export function undelivered(session) {
+  if (!session) return [];
+  return list(Infinity).filter((job) => job.session === session && ENDED.has(job.status) && !existsSync(deliveredFile(job.id)));
+}
+
+export const hasEnded = (job) => ENDED.has(job.status);
+
+/**
+ * Wait up to waitSeconds for any of these jobs to end, then return them all, settled as wait() does. Each id is
+ * checked once before waiting, so an unknown id fails at once.
+ */
+export async function waitAny(ids, waitSeconds = 0) {
+  const deadline = Date.now() + Math.max(0, waitSeconds) * 1000;
+  let found = await Promise.all(ids.map((id) => settle(id)));
+  while (!found.some(hasEnded) && Date.now() < deadline) {
+    await sleep(500);
+    found = await Promise.all(ids.map((id) => settle(id)));
+  }
+  return found;
 }
 
 /** Wait up to waitSeconds for a job to end, then return it. A job whose worker died is settled here. */
@@ -719,6 +810,15 @@ function prune() {
       // Not a job folder, or one being written.
     }
   }
+  // Idempotency keys last as long as the jobs they name.
+  if (!existsSync(requests())) return;
+  for (const name of readdirSync(requests())) {
+    try {
+      if (statSync(join(requests(), name)).mtimeMs < limit) rmSync(join(requests(), name), { force: true });
+    } catch {
+      // Removed meanwhile.
+    }
+  }
 }
 
 function pick(source, keys) {
@@ -728,3 +828,6 @@ function pick(source, keys) {
 }
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** A short synchronous pause, for start(), which stays synchronous: only while another call is writing a key. */
+const sleepSync = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);

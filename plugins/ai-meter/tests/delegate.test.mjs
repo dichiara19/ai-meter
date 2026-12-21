@@ -361,8 +361,8 @@ test("the names that suggest secrets", () => {
   for (const name of [".env.example", ".env.sample", "env.ts", "src/environment.js", "keyboard.txt", "id.txt"]) assert.ok(!looksSecret(name), name);
 });
 
-test("the MCP server lists its tools and runs a delegation", async () => {
-  const { folder, workspace } = setUp({ candidates: [pi] });
+/** The plugin's MCP server on stdio: send a message, await the answer to an id, and every line it wrote. */
+function mcpServer() {
   const server = spawn(process.execPath, [join(here, "..", "scripts", "mcp-server.mjs")], { stdio: ["pipe", "pipe", "inherit"] });
   const answers = [];
   let buffer = "";
@@ -379,6 +379,12 @@ test("the MCP server lists its tools and runs a delegation", async () => {
     for (let i = 0; i < 200 && !answers.find((a) => a.id === id); i++) await new Promise((resolve) => setTimeout(resolve, 100));
     return answers.find((a) => a.id === id);
   };
+  return { server, answers, send, answer };
+}
+
+test("the MCP server lists its tools and runs a delegation", async () => {
+  const { folder, workspace } = setUp({ candidates: [pi] });
+  const { server, answers, send, answer } = mcpServer();
 
   // A failed assertion must not leave the server running: node --test would wait for it.
   try {
@@ -389,7 +395,7 @@ test("the MCP server lists its tools and runs a delegation", async () => {
     send({ id: 4, method: "tools/call", params: { name: "delegate", arguments: { task: "hi", workspace: join(folder, "missing") } } });
 
     assert.equal((await answer(1)).result.serverInfo.name, "ai-meter-delegate");
-    assert.deepEqual((await answer(2)).result.tools.map((t) => t.name), ["delegate", "delegate_result", "delegate_status", "delegate_cancel", "delegate_candidates"]);
+    assert.deepEqual((await answer(2)).result.tools.map((t) => t.name), ["delegate", "delegate_result", "delegate_wait", "delegate_status", "delegate_cancel", "delegate_candidates"]);
     const delegated = (await answer(3)).result.structuredContent;
     assert.equal(delegated.status, "completed");
     assert.equal(delegated.answer, "echo: hi");
@@ -1289,4 +1295,94 @@ test("activity keeps 50 file paths, and counts the others", () => {
   assert.equal(shown.files_written.length, 50);
   assert.equal(shown.files_written.at(-1), "f49.js");
   assert.equal(shown.more_files_left_out, 5, "a file written twice counts once");
+});
+
+test("a repeated client_request_id returns the job already started, and one reused for another task is refused", async () => {
+  const { workspace, calls } = setUp({ candidates: [pi] });
+  const first = jobs.start({ task: "x", workspace, client_request_id: "retry-1" });
+  const again = jobs.start({ task: "x", workspace, client_request_id: "retry-1" });
+
+  assert.equal(again.id, first.id);
+  assert.equal(again.reused, true);
+  assert.throws(() => jobs.start({ task: "y", workspace, client_request_id: "retry-1" }), /used for a different task/);
+  assert.throws(() => jobs.start({ task: "x", workspace, client_request_id: "" }), /client_request_id must be/);
+  const job = await jobs.wait(first.id, 20);
+  assert.equal(job.status, "completed", JSON.stringify({ error: job.error, skipped: job.skipped }));
+  assert.equal(jobs.list().length, 1, "one job for the two calls");
+  assert.equal(calls().filter((c) => c.tool === "claim_capacity").length, 1);
+  assert.equal(report.full(job, jobs.root()).client_request_id, "retry-1");
+});
+
+test("the MCP server tells a coordinator what to do while a job runs, and never to poll", async () => {
+  const { workspace } = setUp({ candidates: [pi], behaviour: { pi: "hang" } });
+  for (const [clientName, wakes] of [["claude-code", true], ["codex-mcp-client", false]]) {
+    const { server, send, answer } = mcpServer();
+    try {
+      send({ id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", clientInfo: { name: clientName } } });
+      send({ id: 2, method: "tools/call", params: { name: "delegate", arguments: { task: "x", workspace } } });
+      const running = (await answer(2)).result.structuredContent;
+      assert.notEqual(running.status, "completed");
+      assert.match(running.next, wakes ? /wait_command as a background command/ : /call delegate_wait/, clientName);
+      assert.match(running.next, /Do not/);
+      assert.match(running.wait_command, new RegExp("'wait' '" + running.job_id + "'$"));
+      await jobs.cancel(running.job_id);
+    } finally {
+      server.stdin.end();
+      server.kill();
+    }
+  }
+});
+
+test("delegate_wait returns an ended job's report; ended jobs not yet read are listed on every answer until read", async () => {
+  const { workspace } = setUp({ candidates: [pi] });
+  const { server, send, answer } = mcpServer();
+  try {
+    send({ id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", clientInfo: { name: "codex-mcp-client" } } });
+    send({ id: 2, method: "tools/call", params: { name: "delegate", arguments: { task: "a", workspace } } });
+    const first = (await answer(2)).result.structuredContent;
+    send({ id: 3, method: "tools/call", params: { name: "delegate_wait", arguments: { job_ids: [first.job_id], wait_seconds: 20 } } });
+    const waited = (await answer(3)).result.structuredContent;
+    assert.equal(waited.ended[0].job_id, first.job_id);
+    assert.equal(waited.ended[0].answer, "echo: a", JSON.stringify({ status: waited.ended[0].status, error: waited.ended[0].error, skipped: waited.ended[0].skipped }));
+    assert.equal(waited.next, undefined, "nothing left to wait for");
+
+    send({ id: 4, method: "tools/call", params: { name: "delegate", arguments: { task: "b", workspace } } });
+    const second = (await answer(4)).result.structuredContent;
+    const secondEnded = await jobs.wait(second.job_id, 60);   // A cold start on Windows has taken over 20 s.
+    assert.equal(secondEnded.status, "completed", JSON.stringify({ error: secondEnded.error, session: secondEnded.session }));
+    send({ id: 5, method: "tools/call", params: { name: "delegate_status", arguments: {} } });
+    assert.equal((await answer(5)).result.structuredContent.ended_jobs, undefined, "a list of jobs already shows them");
+    send({ id: 6, method: "tools/call", params: { name: "delegate_candidates", arguments: {} } });
+    const noticed = (await answer(6)).result.structuredContent;
+    assert.deepEqual(noticed.ended_jobs.map((j) => j.job_id), [second.job_id], "the first job's report was read; only the second is listed");
+    send({ id: 7, method: "tools/call", params: { name: "delegate_result", arguments: { job_id: second.job_id } } });
+    await answer(7);
+    send({ id: 8, method: "tools/call", params: { name: "delegate_candidates", arguments: {} } });
+    assert.equal((await answer(8)).result.structuredContent.ended_jobs, undefined, "reading the report marks it read");
+  } finally {
+    server.stdin.end();
+    server.kill();
+  }
+});
+
+test("the wait command ends when the job does and prints its report, for a coordinator woken by background commands", async () => {
+  const { workspace } = setUp({ candidates: [pi], behaviour: { pi: "hang" } });
+  const { id } = jobs.start({ task: "x", workspace });
+  await waitFor(id, "running");
+  const waiter = spawn(process.execPath, [join(here, "..", "scripts", "delegate.mjs"), "wait", id], { stdio: ["ignore", "pipe", "inherit"] });
+  let printed = "";
+  waiter.stdout.on("data", (chunk) => (printed += chunk));
+  const exited = new Promise((resolve) => waiter.on("exit", resolve));
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+    assert.equal(waiter.exitCode, null, "it waits while the job runs");
+    await jobs.cancel(id);
+    assert.equal(await exited, 0);
+    const result = JSON.parse(printed);
+    assert.equal(result.ended[0].job_id, id);
+    assert.equal(result.ended[0].status, "cancelled");
+    assert.ok(existsSync(join(jobs.root(), id, "delivered")), "the printed report counts as read");
+  } finally {
+    waiter.kill();
+  }
 });

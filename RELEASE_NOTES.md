@@ -9,6 +9,10 @@ Two new services, the order of services in your hands, and OpenCode Go in every 
 ### Settings
 - **Order of services.** Sort the services by name, by most or least used, or in your own order, dragged in Settings → Services. The panel, the desktop widget, the pill, the tooltips and Settings all follow it. A search box above the list finds a service as you type. By [@Murzinio](https://github.com/Murzinio) (#166).
 
+### Delegation plugin 0.4.0
+- **No more polling.** While a delegated job runs, its report says what the coordinator should do (`next`). It also gives a command that ends when the job does (`wait_command`). Claude Code runs that command in the background and is woken when the job ends. Other coordinators call the new `delegate_wait` once they have nothing else to do. Every answer lists the jobs that ended and whose report has not been read yet.
+- **Safe retries.** `delegate` takes a `client_request_id`. Calling again with the same key returns the job already started instead of starting a second one.
+
 ### Fixes
 - **OpenCode Go in every language.** Its description, sign-in texts and quota names were in English in Italian, Spanish, French, German and Portuguese.
 
