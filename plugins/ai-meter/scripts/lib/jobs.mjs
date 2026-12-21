@@ -261,10 +261,13 @@ export function markDelivered(id) {
   if (!existsSync(deliveredFile(id))) writeFileSync(deliveredFile(id), new Date().toISOString());
 }
 
+/** Whether a job's ended report reached the coordinator. */
+export const isDelivered = (id) => existsSync(deliveredFile(id));
+
 /** The ended jobs of one MCP server's session whose report has not reached the coordinator yet, newest first. */
 export function undelivered(session) {
   if (!session) return [];
-  return list(Infinity).filter((job) => job.session === session && ENDED.has(job.status) && !existsSync(deliveredFile(job.id)));
+  return list(Infinity).filter((job) => job.session === session && ENDED.has(job.status) && !isDelivered(job.id));
 }
 
 export const hasEnded = (job) => ENDED.has(job.status);

@@ -15,6 +15,7 @@
 import { randomUUID } from "node:crypto";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import * as claude from "./lib/claude.mjs";
 import * as jobs from "./lib/jobs.mjs";
 import { place, withMeter } from "./lib/meter.mjs";
 import { coordinatorOf } from "./lib/plan.mjs";
@@ -127,7 +128,8 @@ const quoted = (word) => "'" + String(word).replace(/'/g, "'\\''") + "'";
  */
 function nextFor(job) {
   const name = client.toLowerCase();
-  if (name.startsWith("claude") || name.includes("antigravity") || name.includes("agy")) {
+  if (name.startsWith("claude")) return claude.next(job);
+  if (name.includes("antigravity") || name.includes("agy")) {
     return "Run wait_command as a background command (Claude Code: Bash with run_in_background). It ends when the job does and prints its report, which wakes you. Then continue other work or end your turn. Do not call delegate_result or delegate_wait in a loop, and do not sleep.";
   }
   return `When no other work is left, call delegate_wait with job_ids ["${job.id}"]; it returns as soon as the job ends. Do not sleep or call delegate_result in a loop.`;
