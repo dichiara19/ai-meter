@@ -202,3 +202,86 @@ function secondsBetween(start, end) {
   const seconds = (Date.parse(end) - Date.parse(start)) / 1000;
   return Number.isFinite(seconds) ? Math.round(seconds * 10) / 10 : null;
 }
+
+const jsonBytes = (value) => Buffer.byteLength(JSON.stringify(value), "utf8");
+
+/**
+ * Shorten an MCP tool result so its compact JSON stays within limitBytes, for hosts that cap inline MCP results
+ * (Antigravity CLI cuts inline results near 10 KB, so the server targets 8 KB). Essential fields (job_id, status,
+ * candidate, error, next, wait_command, counters, worktree commands, logs) stay; verbose fields are trimmed in order
+ * of expendability and the report states what was cut and where the full details live.
+ */
+export function fitLimit(result, limitBytes = 8000) {
+  if (!result || typeof result !== "object" || jsonBytes(result) <= limitBytes) return result;
+  const out = structuredClone(result);
+  const fits = () => jsonBytes(out) <= limitBytes;
+
+  if (Array.isArray(out.ended) && !fits()) {
+    out.ended = out.ended.map((item) => {
+      if (!item || typeof item !== "object") return item;
+      const { answer, activity, skipped, excluded, notes, ...keep } = item;
+      return { ...keep, result_truncated: true };
+    });
+    out.result_truncated = true;
+    out.full_report_note = "Ended job reports were shortened to fit the client's inline limit; call delegate_result for each job_id or read job.json beside logs.events.";
+  }
+
+  if (typeof out.job_id === "string" && !fits()) {
+    delete out.notes;
+    if (!fits() && Array.isArray(out.skipped)) {
+      out.skipped_count = out.skipped.length;
+      delete out.skipped;
+    }
+    if (!fits() && out.activity) {
+      out.activity = {
+        tool_calls: out.activity.tool_calls,
+        failed_calls: out.activity.failed_calls,
+        files_written: (out.activity.files_written || []).slice(0, 20),
+        activity_truncated: true,
+      };
+    }
+    if (!fits() && typeof out.answer === "string") {
+      out.result_truncated = true;
+      out.answer_truncated = true;
+      out.full_report_note = "Report shortened to fit the client's inline limit; full details are in job.json beside logs.events.";
+      const overhead = jsonBytes({ ...out, answer: "" });
+      const room = Math.max(0, limitBytes - overhead - 16);
+      out.answer = trimToBytes(out.answer, room);
+    }
+  }
+
+  if (Array.isArray(out.candidates) && !fits()) {
+    for (const list of [out.candidates, out.best_effort]) {
+      if (!Array.isArray(list)) continue;
+      for (const item of list) delete item.why;
+    }
+    for (const key of ["best_effort", "candidates"]) {
+      if (fits() || !Array.isArray(out[key])) continue;
+      const total = out[key].length;
+      while (out[key].length > 1 && !fits()) out[key].pop();
+      if (out[key].length < total) {
+        out[key + "_truncated"] = total - out[key].length;
+        out.result_truncated = true;
+      }
+    }
+  }
+
+  if (!fits() && Array.isArray(out.excluded)) {
+    out.excluded = out.excluded.map(({ models, ...rest }) => rest);
+    out.result_truncated = true;
+  }
+  return out;
+}
+
+/** Trim a string so its JSON-encoded UTF-8 size stays at or below maxBytes. */
+function trimToBytes(text, maxBytes) {
+  if (maxBytes <= 1) return "";
+  let low = 0;
+  let high = text.length;
+  while (low < high) {
+    const mid = (low + high + 1) >> 1;
+    if (Buffer.byteLength(JSON.stringify(text.slice(0, mid) + "…"), "utf8") <= maxBytes) low = mid;
+    else high = mid - 1;
+  }
+  return low > 0 ? text.slice(0, low) + "…" : "";
+}

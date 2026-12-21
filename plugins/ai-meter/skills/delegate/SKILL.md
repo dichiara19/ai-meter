@@ -38,7 +38,7 @@ The task, and every file the agent reads, go to the provider of the chosen model
    - `wait_seconds` up to 50, only when this turn needs the result;
    - `client_request_id`, a key of your own for this task: if the call fails or its answer is lost, call again with the same key and you get the job already started, not a second one. A new task needs a new key.
 3. **Do not poll it.** A report of a job still running carries `next`, which says what to do, and `wait_command`. Follow `next`:
-   - in Claude Code, run `wait_command` with Bash and `run_in_background: true`. It ends when the job does and prints the report, which wakes you; meanwhile continue other work, or end your turn;
+   - in Claude Code, run `wait_command` with Bash and `run_in_background: true`; in Antigravity CLI, run `wait_command` with `run_command` and `WaitMsBeforeAsync: 500` (do not poll `manage_task`). It ends when the job does and prints the report, which wakes you; meanwhile continue other work, or end your turn;
    - where that is not offered, call `delegate_wait` with the job ids once you have no other work left. It returns as soon as one ends, after at most 50 s.
 
    Never call `delegate_result` in a loop, and never sleep. Every answer of these tools lists in `ended_jobs` the jobs you started that ended and whose report you have not read: read each with `delegate_result`. `delegate_status` lists recent jobs; `delegate_cancel` stops one, with the processes it started, and releases its lease. `timeout_seconds` covers the whole job, choosing the candidate included. At most four jobs run at once: a fifth is refused until one ends.
@@ -89,7 +89,7 @@ Cloudflare Workers AI models are priced, but free within 10,000 Neurons a day. T
 
 ## Subscription plans: only with the user's agreement
 
-The user's other plan can take a task too: from Claude Code, **Codex on the ChatGPT plan**; from Codex, **Claude Code on the Claude plan**. Never the plan you run on: the plugin tells AI Meter which one that is (pass `coordinator` only if you are not Claude Code or Codex on your own plan). A plan task never draws on pay-as-you-go billing.
+The user's other plan can take a task too: from Claude Code, **Codex on the ChatGPT plan**; from Codex, **Claude Code on the Claude plan**; from Antigravity CLI, either (and Antigravity itself on the Google AI plan when enabled). Never the plan you run on: the plugin tells AI Meter which one that is (pass `coordinator` only if you are not Claude Code, Codex or Antigravity CLI on your own plan). A plan task never draws on pay-as-you-go billing.
 
 - They are never candidates unless asked for: `excluded` reports them as `plan_not_requested`. `delegate_candidates` with `include_plan: true` lists them, with `billing: "included_in_plan"` and the plan's `windows` (room left, the user's reserve, the reset).
 - **Before using one, ask the user.** Say which plan and window the task would draw on and how much room is left above their reserve. Then call `delegate` with `allow_plan: true`. Free models are still tried first, unless the plan's room is about to be lost at a reset.

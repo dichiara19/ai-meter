@@ -50,6 +50,7 @@ test("a plan agent's environment keeps only what a program needs, never API keys
     ANTHROPIC_API_KEY: "sk-ant-x", ANTHROPIC_BASE_URL: "https://proxy.example", ANTHROPIC_AUTH_TOKEN: "t", CLAUDE_CODE_OAUTH_TOKEN: "o",
     CLAUDE_CODE_USE_BEDROCK: "1", CLAUDECODE: "1", CLAUDE_CODE_ENTRYPOINT: "cli", CLAUDE_CODE_SSE_PORT: "1234",
     OPENAI_API_KEY: "sk-x", OPENAI_BASE_URL: "https://proxy.example", CODEX_API_KEY: "sk-y", CODEX_HOME: "/elsewhere", AWS_BEARER_TOKEN_BEDROCK: "b",
+    GEMINI_API_KEY: "AIza-x", AGY_ADC_AUTH: "1",
     WSLENV: "ANTHROPIC_API_KEY/u", NODE_OPTIONS: "--require x", SOMETHING_ELSE: "y",
   };
   const linux = cleanEnvironment({ PATH: "/home/me/.local/bin:/usr/bin", FAKE: "1", ANTHROPIC_API_KEY: "from-the-description" }, base, "linux");
@@ -82,6 +83,7 @@ test("the sign-in check accepts only a plan sign-in, and reads nothing else of t
 test("the coordinator's service comes from its client name", () => {
   assert.equal(coordinatorOf("claude-code"), "claude");
   assert.equal(coordinatorOf("codex-mcp-client"), "openai");
+  assert.equal(coordinatorOf("antigravity-client"), "antigravity");
   assert.equal(coordinatorOf("unknown"), null);
   assert.equal(coordinatorOf(undefined), null);
 });

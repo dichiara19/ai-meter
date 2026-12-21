@@ -22,6 +22,7 @@ import * as report from "./lib/report.mjs";
 import { VERSION } from "./lib/version.mjs";
 
 const MAXIMUM_WAIT_SECONDS = 50;   // Codex gives an MCP call 60 s by default.
+const ANTIGRAVITY_RESULT_LIMIT = 8000;   // Antigravity CLI caps inline MCP results near 10 KB.
 const REQUEST_LIMIT_CHARACTERS = 1024 * 1024;   // A task is text; a longer line is refused, and the server goes on.
 let client = "unknown";
 const session = randomUUID();
@@ -120,14 +121,22 @@ const seconds = (value, fallback = 0) => Math.min(Math.max(value === undefined |
 /** A single-quoted word for a POSIX shell: Claude Code's Bash tool, Git Bash on Windows, and Antigravity's shell. */
 const quoted = (word) => "'" + String(word).replace(/'/g, "'\\''") + "'";
 
+const isAntigravity = (name) => {
+  const lower = String(name || "").toLowerCase();
+  return lower.includes("antigravity") || lower.includes("agy");
+};
+
 /**
- * What a coordinator should do while a job runs, by client. Claude Code wakes when a background command ends; so,
- * by T3 Code's adapter, does Antigravity CLI. Other clients have no wake this server can use, so they wait in bounded
- * calls once they have nothing else to do.
+ * What a coordinator should do while a job runs, by client. Claude Code wakes when a background command ends; so does
+ * Antigravity CLI (clientInfo "antigravity-client"). Other clients have no wake this server can use, so they wait in
+ * bounded calls once they have nothing else to do.
  */
 function nextFor(job) {
   const name = client.toLowerCase();
-  if (name.startsWith("claude") || name.includes("antigravity") || name.includes("agy")) {
+  if (isAntigravity(name)) {
+    return "Run wait_command as a background command (run_command with WaitMsBeforeAsync: 500). It ends when the job does and prints its report, which wakes you. Then continue other work or end your turn. Do not call delegate_result or delegate_wait in a loop, do not poll manage_task, and do not sleep.";
+  }
+  if (name.startsWith("claude")) {
     return "Run wait_command as a background command (Claude Code: Bash with run_in_background). It ends when the job does and prints its report, which wakes you. Then continue other work or end your turn. Do not call delegate_result or delegate_wait in a loop, and do not sleep.";
   }
   return `When no other work is left, call delegate_wait with job_ids ["${job.id}"]; it returns as soon as the job ends. Do not sleep or call delegate_result in a loop.`;
@@ -143,7 +152,9 @@ function reportOf(job) {
   return { ...result, next: nextFor(job), wait_command: [process.execPath, cli, "wait", job.id].map(quoted).join(" ") };
 }
 
-async function call(name, args) {
+async function call(name, rawArgs) {
+  // Antigravity CLI injects a display-only toolSummary argument on eager MCP calls: strip it before forwarding.
+  const { toolSummary: _toolSummary, ...args } = rawArgs || {};
   const wait = seconds(args.wait_seconds);
   switch (name) {
     case "delegate": {
@@ -204,8 +215,11 @@ async function handle(message) {
       return { tools: TOOLS };
     case "tools/call":
       try {
-        const result = withEndedJobs(await call(params.name, params.arguments || {}));
-        return { content: [{ type: "text", text: JSON.stringify(result, null, 2) }], structuredContent: result };
+        const raw = withEndedJobs(await call(params.name, params.arguments || {}));
+        const agy = isAntigravity(client);
+        const result = agy ? report.fitLimit(raw, ANTIGRAVITY_RESULT_LIMIT) : raw;
+        const text = agy ? JSON.stringify(result) : JSON.stringify(result, null, 2);
+        return { content: [{ type: "text", text }], structuredContent: result };
       } catch (error) {
         return { content: [{ type: "text", text: error.message }], isError: true };
       }
