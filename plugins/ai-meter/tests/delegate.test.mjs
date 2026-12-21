@@ -595,7 +595,7 @@ test("the plugin's version lives in its manifests only, and they agree", async (
   assert.equal(manifest("plugin.json").version, manifest(".claude-plugin/plugin.json").version);
   assert.equal(VERSION, manifest("plugin.json").version);
   for (const file of ["scripts/mcp-server.mjs", "scripts/lib/meter.mjs"]) assert.doesNotMatch(readFileSync(join(here, "..", file), "utf8"), /"\d+\.\d+\.\d+"/, file + " has a version of its own");
-  for (const file of ["mcp.json", ".mcp.json"]) assert.ok(manifest(file).mcpServers["ai-meter-delegate"].args[0].endsWith("scripts/mcp-server.mjs"), file);
+  for (const file of ["mcp.json", ".mcp.json", "mcp_config.json"]) assert.ok(manifest(file).mcpServers["ai-meter-delegate"].args[0].endsWith("scripts/mcp-server.mjs"), file);
 });
 
 test("a modify review shows the files the agent created, without committing them", async () => {
@@ -1315,7 +1315,7 @@ test("a repeated client_request_id returns the job already started, and one reus
 
 test("the MCP server tells a coordinator what to do while a job runs, and never to poll", async () => {
   const { workspace } = setUp({ candidates: [pi], behaviour: { pi: "hang" } });
-  for (const [clientName, wakes] of [["claude-code", true], ["codex-mcp-client", false]]) {
+  for (const [clientName, wakes] of [["claude-code", true], ["antigravity-client", true], ["codex-mcp-client", false]]) {
     const { server, send, answer } = mcpServer();
     try {
       send({ id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", clientInfo: { name: clientName } } });
@@ -1323,6 +1323,7 @@ test("the MCP server tells a coordinator what to do while a job runs, and never 
       const running = (await answer(2)).result.structuredContent;
       assert.notEqual(running.status, "completed");
       assert.match(running.next, wakes ? /wait_command as a background command/ : /call delegate_wait/, clientName);
+      if (clientName === "antigravity-client") assert.match(running.next, /WaitMsBeforeAsync/);
       assert.match(running.next, /Do not/);
       assert.match(running.wait_command, new RegExp("'wait' '" + running.job_id + "'$"));
       await jobs.cancel(running.job_id);
@@ -1331,6 +1332,60 @@ test("the MCP server tells a coordinator what to do while a job runs, and never 
       server.kill();
     }
   }
+});
+
+test("for Antigravity CLI, the MCP server strips toolSummary and caps inline results within 8 KB", async () => {
+  const { workspace, calls } = setUp({ candidates: [pi] });
+  const { server, send, answer } = mcpServer();
+  try {
+    send({ id: 1, method: "initialize", params: { protocolVersion: "2025-11-25", clientInfo: { name: "antigravity-client", version: "v1.0.0" } } });
+    send({ id: 2, method: "tools/call", params: { name: "delegate_candidates", arguments: { toolSummary: "List delegation candidates" } } });
+    const listed = await answer(2);
+    assert.equal(listed.result.isError, undefined);
+    const meterArgs = calls().find((c) => c.tool === "list_candidates").arguments;
+    assert.equal(meterArgs.toolSummary, undefined, "toolSummary must not be forwarded to AI Meter");
+    assert.equal(meterArgs.coordinator, "antigravity");
+
+    const hugeTask = "a".repeat(12000);
+    send({ id: 3, method: "tools/call", params: { name: "delegate", arguments: { task: hugeTask, workspace, wait_seconds: 20, toolSummary: "Run huge task" } } });
+    const done = (await answer(3)).result;
+    assert.ok(Buffer.byteLength(done.content[0].text, "utf8") <= 8000, "inline text stays within 8 KB");
+    assert.equal(done.structuredContent.status, "completed");
+    assert.equal(done.structuredContent.result_truncated, true);
+    assert.equal(done.structuredContent.answer_truncated, true);
+    assert.match(done.structuredContent.full_report_note, /job\.json/);
+  } finally {
+    server.stdin.end();
+    server.kill();
+  }
+});
+
+test("fitLimit leaves small results alone and compacts large reports, delegate_wait and delegate_candidates", () => {
+  const small = { job_id: "j1", status: "completed", answer: "ok" };
+  assert.equal(report.fitLimit(small, 8000), small);
+
+  const manyCandidates = {
+    candidates: Array.from({ length: 60 }, (_, i) => ({ service: "openrouter", model: "m/" + i + ":free", runtime: "pi", where: "wsl", pool: "p", why: "x".repeat(200) })),
+    pools: [{ pool: "p" }],
+    excluded: [{ service: "s", reason: "runtime_has_no_key", count: 5, models: Array.from({ length: 200 }, (_, i) => "model-" + i) }],
+    runtimes: { found: [] },
+  };
+  const fittedCandidates = report.fitLimit(manyCandidates, 4000);
+  assert.ok(Buffer.byteLength(JSON.stringify(fittedCandidates), "utf8") <= 4000);
+  assert.equal(fittedCandidates.result_truncated, true);
+  assert.ok(fittedCandidates.candidates.length >= 1);
+
+  const waited = {
+    ended: [
+      { job_id: "j1", status: "completed", answer: "x".repeat(6000), logs: { events: "/tmp/e" } },
+      { job_id: "j2", status: "completed", answer: "y".repeat(6000), logs: { events: "/tmp/e2" } },
+    ],
+    running: [],
+  };
+  const fittedWaited = report.fitLimit(waited, 4000);
+  assert.ok(Buffer.byteLength(JSON.stringify(fittedWaited), "utf8") <= 4000);
+  assert.equal(fittedWaited.result_truncated, true);
+  assert.deepEqual(fittedWaited.ended.map((j) => j.job_id), ["j1", "j2"]);
 });
 
 test("delegate_wait returns an ended job's report; ended jobs not yet read are listed on every answer until read", async () => {

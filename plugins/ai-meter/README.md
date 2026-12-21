@@ -1,12 +1,13 @@
 # AI Meter delegation plugin
 
-A plugin for **Claude Code** and **Codex** that hands self-contained coding tasks to a coding agent you already have, such as Pi or OpenCode, on a free model, or, when you allow it, to Codex or Claude Code on your own subscription plan. [AI Meter](../../README.md) chooses where the task can run and paces it; the plugin runs the agent ([ADR 0002](../../docs/adr/0002-delegation-through-coordinator-plugins.md), [ADR 0003](../../docs/adr/0003-delegation-on-subscription-plans.md)).
+A plugin for **Claude Code**, **Codex** and **Antigravity CLI (`agy`)** that hands self-contained coding tasks to a coding agent you already have, such as Pi or OpenCode, on a free model, or, when you allow it, to Codex, Claude Code or Antigravity CLI on your own subscription plan. [AI Meter](../../README.md) chooses where the task can run and paces it; the plugin runs the agent ([ADR 0002](../../docs/adr/0002-delegation-through-coordinator-plugins.md), [ADR 0003](../../docs/adr/0003-delegation-on-subscription-plans.md)).
 
-The same folder is both plugins, each in its coordinator's standard layout:
+The same folder is all three plugins, each in its coordinator's standard layout:
 - **Claude Code** reads `.claude-plugin/plugin.json`, `.mcp.json` and the hooks it names, `hooks/claude-hooks.json`. The server's tool calls may last 120 s (`timeout` in `.mcp.json`), above the 50 s a wait can hold.
 - **Codex** reads the portable Agent Plugins 1.0.0 manifest: `plugin.json`, with its settings under `extensions.com.openai`, and `mcp.json`, where the server is declared as `stdio`.
+- **Antigravity CLI** reads `plugin.json` and `mcp_config.json` (or `mcp.json` when `enable-agent-plugins-spec` is enabled), plus `skills/delegate/SKILL.md`.
 
-Both get the same MCP server and the same `delegate` skill. The marketplaces are at the repository root, `.claude-plugin/marketplace.json` and `.agents/plugins/marketplace.json`. The plugin's version is kept in its manifests only.
+All three get the same MCP server and the same `delegate` skill. The marketplaces are at the repository root, `.claude-plugin/marketplace.json` and `.agents/plugins/marketplace.json`. The plugin's version is kept in its manifests only.
 
 ## What you need
 
@@ -39,6 +40,16 @@ codex plugin add ai-meter@ai-meter
 Codex copies the plugin into `~/.codex/plugins/cache`; `codex plugin marketplace upgrade` updates it. A local checkout also works as the marketplace: pass its folder instead of `dichiara19/ai-meter`.
 
 For the optional Codex reminder, review the plugin's [Stop hook](hooks/codex.json) and [script](scripts/codex-stop.mjs) in Codex before trusting it. A headless run needs trust set up beforehand. The blocking wait works without hook trust, including when you register only the MCP server.
+
+**Antigravity CLI (`agy`):**
+
+```bash
+agy plugin install https://github.com/dichiara19/ai-meter/tree/main/plugins/ai-meter
+```
+
+Or from a local checkout: `agy plugin install ./plugins/ai-meter`. Antigravity namespaces the plugin's server as `ai-meter_ai-meter-delegate`. Alternatively, register the server standalone with `agy mcp add ai-meter-delegate node -- /path/to/plugins/ai-meter/scripts/mcp-server.mjs`.
+
+In headless runs (`agy -p`), Antigravity rejects tools without an allow rule under `permissions.allow` in `~/.gemini/antigravity-cli/settings.json` (or `--settings` for one run): add `"mcp(ai-meter_ai-meter-delegate/*)"` (or `"mcp(ai-meter-delegate/*)"` for `agy mcp add`), and `"command(node)"` if the session runs `wait_command` in the background.
 
 ## Use
 
@@ -78,6 +89,7 @@ A job runs in its own worker process, so it outlives the call that started it.
 - **Claude Code** runs that command in the background, and wakes when it ends. `next` gives the Bash `timeout` too: in `claude -p` and the Agent SDK a background command stops after 30 minutes unless the call sets a longer one, at most two hours.
 - **Claude Code's hooks** back this up. `SessionStart` adds a short paragraph on following jobs without polling (about 80 tokens). `Stop` keeps Claude from ending its turn while a job of this session has an unread report, or still runs with no background wait on it, and says which command to run. It finds the session's jobs in the session's transcript, in the results of its `delegate` calls, so it needs no state shared with the server; a session not saved to disk (`--no-session-persistence`) has no transcript, and the hook then lets every stop through. Claude passes `stop_hook_active` once a Stop hook has sent it back to work: the hook then lets the stop through when what it would report has not changed, so it never loops.
 - **Codex** does other work, then calls `delegate_wait` for all pending jobs before finishing the turn. It follows `next` again if the wait expires or jobs remain. The optional Stop hook gives at most one reminder per turn for unread reports and jobs still running. It passes only job ids. Reading the report through a tool acknowledges it. Neither the hook nor a background command can restart an idle turn.
+- **Antigravity CLI** runs that command in the background as well, with `run_command`, and wakes when it ends. Its inline MCP results are kept within 8 KB (below its cap near 10 KB), and its `toolSummary` argument is ignored.
 - **Other coordinators** are told to call `delegate_wait` once they have no other work left.
 - **Reports not yet read.** Codex identifies the thread on each tool call. Without this metadata, a session lasts for the MCP server process. Every answer lists in `ended_jobs` the session's jobs that ended and whose report the coordinator has not read yet. A report of an ended job counts as read once a tool or the wait command returns it.
 
@@ -168,10 +180,14 @@ For the same model, the agent with the smaller fixed cost per request comes firs
 
 - **Claude Code.** The skill loads as `ai-meter:delegate`; each tool call appears as an MCP call to `ai-meter-delegate` with its arguments, and its JSON result. A job in the background shows as the background command running `wait_command`, when the coordinator follows `next`; otherwise not until it reads `delegate_result` or `delegate_wait`.
 - **Codex.** `codex mcp list` shows `ai-meter-delegate` from the plugin's cache folder. Tool calls appear as MCP calls in the session.
+- **Antigravity CLI.** `agy plugin list` shows `ai-meter` with the `delegate` skill and `ai-meter-delegate` MCP server (namespaced `ai-meter_ai-meter-delegate`). Background waits run via `run_command` and wake the session when the job finishes.
 
-Checked with Claude Code 2.1.316 run headless (`claude -p`). The background wait and the hooks were checked with Claude Code 2.1.353 run headless, with the fake AI Meter and agent of the tests: Claude ran `wait_command` in the background as `next` said, ended its turn, and was woken when the job ended. The interactive screens of both were not observed yet.
+Checked headless, in WSL, with the fake AI Meter and agent of the tests:
+- **Claude Code 2.1.353** ran `wait_command` in the background as `next` said, ended its turn, and was woken when the job ended.
+- **Antigravity CLI 1.6.1** called `delegate`, ran `wait_command` through `run_command` without polling, and got the answer.
+- **Codex CLI 0.179.0**, in two `codex exec --json` runs with a local marketplace: one job took a single `delegate_wait` in Code Mode; in the other, the trusted Stop hook continued the turn after a premature final answer and Codex read the report with `delegate_result`.
 
-Checked with Claude Code 2.1.316 run headless (`claude -p`) and Codex CLI 0.179.0 in WSL. In two `codex exec --json` runs with a local marketplace, fake AI Meter and fake Pi, one job took a single `delegate_wait` in Code Mode. In the other, the trusted Stop hook continued the turn after a premature final answer and Codex read the report with `delegate_result`.
+The interactive screens of the three were not observed yet.
 
 <details>
 <summary>Why Codex waits and how the hook works (0.179.0)</summary>

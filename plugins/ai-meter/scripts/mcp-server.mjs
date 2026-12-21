@@ -23,6 +23,7 @@ import * as report from "./lib/report.mjs";
 import { VERSION } from "./lib/version.mjs";
 
 const MAXIMUM_WAIT_SECONDS = 50;   // Fits even a client with a 60 s tool timeout.
+const ANTIGRAVITY_RESULT_LIMIT = 8000;   // Antigravity CLI caps inline MCP results near 10 KB.
 const REQUEST_LIMIT_CHARACTERS = 1024 * 1024;   // A task is text; a longer line is refused, and the server goes on.
 let client = "unknown";
 const serverSession = randomUUID();
@@ -121,10 +122,15 @@ const seconds = (value, fallback = 0) => Math.min(Math.max(value === undefined |
 /** A single-quoted word for a POSIX shell: Claude Code's Bash tool, Git Bash on Windows, and Antigravity's shell. */
 const quoted = (word) => "'" + String(word).replace(/'/g, "'\\''") + "'";
 
+const isAntigravity = (name) => {
+  const lower = String(name || "").toLowerCase();
+  return lower.includes("antigravity") || lower.includes("agy");
+};
+
 /**
- * What a coordinator should do while a job runs, by client. Claude Code wakes when a background command ends; so,
- * by T3 Code's adapter, does Antigravity CLI. Other clients have no wake this server can use, so they wait in bounded
- * calls once they have nothing else to do.
+ * What a coordinator should do while a job runs, by client. Claude Code wakes when a background command ends; so does
+ * Antigravity CLI (clientInfo "antigravity-client"). Other clients have no wake this server can use, so they wait in
+ * bounded calls once they have nothing else to do.
  */
 function nextFor(job, running = [job]) {
   const name = client.toLowerCase();
@@ -133,8 +139,8 @@ function nextFor(job, running = [job]) {
     return `Continue other work, then before ending this turn call delegate_wait with job_ids ${ids} plus any other pending ids (default 50 s). Follow next on timeout. In Code Mode use yield_time_ms 60000 and resume a yielded cell with wait. Do not poll, sleep or background wait_command. Codex will not wake an idle turn.`;
   }
   if (name.startsWith("claude")) return claude.next(job);
-  if (name.includes("antigravity") || name.includes("agy")) {
-    return "Run wait_command as a background command (Claude Code: Bash with run_in_background). It ends when the job does and prints its report, which wakes you. Then continue other work or end your turn. Do not call delegate_result or delegate_wait in a loop, and do not sleep.";
+  if (isAntigravity(name)) {
+    return "Run wait_command as a background command (run_command with WaitMsBeforeAsync: 500). It ends when the job does and prints its report, which wakes you. Then continue other work or end your turn. Do not call delegate_result or delegate_wait in a loop, do not poll manage_task, and do not sleep.";
   }
   return `When no other work is left, call delegate_wait with job_ids ["${job.id}"]; it returns as soon as the job ends. Do not sleep or call delegate_result in a loop.`;
 }
@@ -149,7 +155,9 @@ function reportOf(job) {
   return { ...result, next: nextFor(job), wait_command: [process.execPath, cli, "wait", job.id].map(quoted).join(" ") };
 }
 
-async function call(name, args, session) {
+async function call(name, rawArgs, session) {
+  // Antigravity CLI adds a display-only toolSummary argument to MCP calls: it is dropped before the arguments are read.
+  const { toolSummary: _toolSummary, ...args } = rawArgs || {};
   const wait = seconds(args.wait_seconds);
   switch (name) {
     case "delegate": {
@@ -214,8 +222,11 @@ async function handle(message) {
         const thread = params._meta?.threadId;
         const session = client.toLowerCase().includes("codex") && typeof thread === "string" && thread
           ? "codex:" + thread : serverSession;
-        const result = withEndedJobs(await call(params.name, params.arguments || {}, session), session);
-        return { content: [{ type: "text", text: JSON.stringify(result, null, 2) }], structuredContent: result };
+        const raw = withEndedJobs(await call(params.name, params.arguments || {}, session), session);
+        const agy = isAntigravity(client);
+        const result = agy ? report.fitLimit(raw, ANTIGRAVITY_RESULT_LIMIT) : raw;
+        const text = agy ? JSON.stringify(result) : JSON.stringify(result, null, 2);
+        return { content: [{ type: "text", text }], structuredContent: result };
       } catch (error) {
         return { content: [{ type: "text", text: error.message }], isError: true };
       }

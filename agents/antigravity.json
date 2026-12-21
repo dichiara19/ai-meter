@@ -2,5 +2,41 @@
   "id": "antigravity",
   "name": "Antigravity CLI",
   "programs": { "windows": ["agy"], "wsl": ["agy"] },
-  "folders": [".gemini/antigravity-cli"]
+  "program_folders": { "windows": ["AppData/Local/Programs/Antigravity CLI"] },
+  "folders": [".gemini/antigravity-cli"],
+  "plan": {
+    "service": "antigravity",
+    "models": [
+      "gemini-4-neon-high",
+      "gemini-4-carbon-high",
+      "gemini-4-hydrogen-medium",
+      "gemini-4-hydrogen-low"
+    ],
+    "sign_in": { "arguments": ["login", "--status"], "text": "(Google OAuth)" }
+  },
+  "dispatch": {
+    "places": {
+      "wsl": { "versions": ["1.x"] }
+    },
+    "environment_policy": "clean",
+    "arguments": {
+      "read_only": ["--no-server", "--output-format", "stream-json", "--disable-slash-commands", "--settings", "{\"useG1Credits\":false,\"modelProvider\":\"\",\"gcp\":null,\"allowNonWorkspaceAccess\":false,\"disableSlashCommands\":true,\"toolPermission\":\"request-review\",\"agentMode\":\"\",\"permissions\":{\"deny\":[\"write_file(*)\",\"command(*)\",\"read_url(*)\",\"execute_url(*)\",\"mcp(*)\"]}}", "--model", "{model}"],
+      "modify": ["--no-server", "--output-format", "stream-json", "--disable-slash-commands", "--settings", "{\"useG1Credits\":false,\"modelProvider\":\"\",\"gcp\":null,\"allowNonWorkspaceAccess\":false,\"disableSlashCommands\":true,\"toolPermission\":\"request-review\",\"agentMode\":\"accept-edits\",\"permissions\":{\"allow\":[\"command(*)\"],\"deny\":[\"read_url(*)\",\"execute_url(*)\",\"mcp(*)\"]}}", "--model", "{model}"]
+    },
+    "output": {
+      "format": "jsonl (stream-json)",
+      "end": "the result event",
+      "outcome": "the result event: status SUCCESS; CANCELED or INTERRUPTED cancelled; anything else failed",
+      "requests": "the number of step_update events with step_type agent_response and a distinct step_index",
+      "tokens": "usage of the result event (input_tokens plus cache_read_tokens, and output_tokens which already include thinking_tokens); unknown when stopped",
+      "rate_limited": "a result error that names 429, RESOURCE_EXHAUSTED, a quota or usage limit",
+      "billing": "runs on the Google AI plan through Google OAuth only: clean environment, sign_in_check requires (Google OAuth), and --settings forces useG1Credits false, modelProvider empty and gcp null"
+    },
+    "notes": [
+      "Runs on the Google AI plan through Antigravity CLI's own Google OAuth sign-in, never on GEMINI_API_KEY, ADC, a GCP project or AI credit overages: start it from a clean environment and run the sign_in_check first.",
+      "Piping the prompt to stdin without -p runs print mode with --input-format text; --no-server avoids attaching to a shared CLI server, and --disable-slash-commands stops prompts starting with / from running slash commands or skills.",
+      "read_only denies write_file(*), command(*), read_url(*), execute_url(*) and mcp(*) via --settings (Deny overrides any user allow rule); modify enables accept-edits and command(*) inside the worktree while keeping web and MCP tools denied.",
+      "Each vendor's terms of use apply to its CLI."
+    ]
+  }
 }

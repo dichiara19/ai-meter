@@ -68,8 +68,9 @@ const longOutput = () => "✔ case\n".repeat(200) + "ℹ tests 8\nℹ pass 8\n�
 
 if (runtime === "signin") {
   // Claude Code's auth status answers in JSON on stdout (with the account, which the plugin must drop); Codex's login
-  // status writes a line to stderr.
+  // status writes a line to stderr; Antigravity CLI writes its status to stdout.
   if (behaviour === "claude") process.stdout.write(JSON.stringify({ loggedIn: true, authMethod: signIn === "plan" ? "claude.ai" : "api_key", email: "someone@example.invalid" }));
+  else if (behaviour === "antigravity") process.stdout.write(signIn === "plan" ? "Signed in as someone@example.invalid (Google OAuth).\n" : "Signed in via Gemini API key (GEMINI_API_KEY).\n");
   else process.stderr.write(signIn === "plan" ? "Logged in using ChatGPT\n" : "Logged in using an API key - sk-proj-***test\n");
   process.exit(0);
 }
@@ -80,7 +81,7 @@ process.stdin.setEncoding("utf8");
 for await (const chunk of process.stdin) task += chunk;   // Ends only when the plugin closes stdin.
 
 const cost = behaviour === "paid" || behaviour === "priced" ? 0.0021 : 0;
-if (runtime === "claude" || runtime === "codex") plan();
+if (runtime === "claude" || runtime === "codex" || runtime === "antigravity") plan();
 else if (behaviour === "hang") setInterval(() => {}, 1000);
 else if (behaviour === "family") family();
 else if (runtime === "pi") pi();
@@ -101,11 +102,29 @@ function plan() {
       emit({ type: "rate_limit_event", rate_limit_info: { status: "allowed", rateLimitType: "five_hour", overageStatus: "allowed", isUsingOverage: true } });
       return setInterval(() => {}, 1000);
     }
+    if (runtime === "antigravity") {
     if (behaviour === "limit") {
+      emit(recorded[0]);
+      emit({ event: "result", result: { conversation_id: "conv-agy-1", status: "ERROR", response: "", error: "RESOURCE_EXHAUSTED: Model quota limit reached", duration_seconds: 0.4, num_turns: 1, usage: { input_tokens: 0, output_tokens: 0, thinking_tokens: 0, cache_read_tokens: 0, total_tokens: 0 } } });
+      process.exit(3);
+    }
+    for (const event of recorded) emit(event);
+    return;
+  }
+  if (behaviour === "limit") {
       emit({ type: "rate_limit_event", rate_limit_info: { status: "rejected", rateLimitType: "five_hour", isUsingOverage: false } });
       return emit({ type: "result", subtype: "success", is_error: true, num_turns: 1, result: "Claude AI usage limit reached", usage: { input_tokens: 3, output_tokens: 0 } });
     }
     for (const event of rest) emit(event);
+    return;
+  }
+  if (runtime === "antigravity") {
+    if (behaviour === "limit") {
+      emit(recorded[0]);
+      emit({ event: "result", result: { conversation_id: "conv-agy-1", status: "ERROR", response: "", error: "RESOURCE_EXHAUSTED: Model quota limit reached", duration_seconds: 0.4, num_turns: 1, usage: { input_tokens: 0, output_tokens: 0, thinking_tokens: 0, cache_read_tokens: 0, total_tokens: 0 } } });
+      process.exit(3);
+    }
+    for (const event of recorded) emit(event);
     return;
   }
   if (behaviour === "limit") {

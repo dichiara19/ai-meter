@@ -22,7 +22,7 @@ const POSIX_KEEP = ["HOME", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "LC_CT
  * Variables that could make an agent bill an API instead of a plan, or tie it to the coordinator's session. They are
  * never kept, even when the agent's description or the keep lists above name them: a second line of defence.
  */
-const NEVER = /^(ANTHROPIC_|CLAUDE_CODE_|CLAUDECODE$|CLAUDE_CONFIG_DIR$|OPENAI_|CODEX_|AZURE_|AWS_|GOOGLE_|GEMINI_|VERTEX|BEDROCK|OPENROUTER_|LITELLM_|HTTPS?_PROXY$|ALL_PROXY$|NODE_OPTIONS$|WSLENV$)/i;
+const NEVER = /^(ANTHROPIC_|CLAUDE_CODE_|CLAUDECODE$|CLAUDE_CONFIG_DIR$|OPENAI_|CODEX_|AZURE_|AWS_|GOOGLE_|GEMINI_|AGY_|VERTEX|BEDROCK|OPENROUTER_|LITELLM_|HTTPS?_PROXY$|ALL_PROXY$|NODE_OPTIONS$|WSLENV$)/i;
 
 /**
  * The environment a plan agent starts with: the variables of the keep list found in base (this process's
@@ -130,11 +130,13 @@ export function judge(check, stdout, stderr) {
 
 /**
  * The service a coordinator runs on, from the client name it gave the plugin's MCP server: Claude Code runs on the
- * Claude plan, Codex on the ChatGPT one (service openai). Null when the client is not one of them.
+ * Claude plan, Codex on the ChatGPT one (service openai), Antigravity CLI on Google Antigravity (service antigravity).
+ * Null when the client is not one of them.
  */
 export function coordinatorOf(client) {
   const name = String(client || "").toLowerCase();
   if (name.startsWith("claude")) return "claude";
   if (name.includes("codex")) return "openai";
+  if (name.includes("antigravity") || name.includes("agy")) return "antigravity";
   return null;
 }
