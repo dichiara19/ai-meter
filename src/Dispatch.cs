@@ -21,6 +21,8 @@ namespace AIMeter
 
         /// <summary>The structured warning that OpenRouter may bill a :free request to a provider key linked to it (BYOK).</summary>
         public const string ByokFallback = "openrouter_byok_fallback";
+        /// <summary>The structured warning that a plan agent's own settings let the user's sessions pay past the plan (AgentPlan.OverageOn).</summary>
+        public const string PlanOverage = "plan_overage_on_in_agent";
 
         /// <summary>
         /// Describe how to run the agent of an access (runtime, place and provider) on a model, from the agent's definition
@@ -149,9 +151,11 @@ namespace AIMeter
                 };
                 plan.Billing = Candidates.IncludedInPlan;
             }
-            plan.Warnings.AddRange(Warnings(access.Service));
+            plan.Warnings.AddRange(Warnings(access));
             if (plan.Warnings.Contains(ByokFallback))
                 plan.Notes.Add("OpenRouter can route a :free model to a provider key you linked (BYOK), billed to that account.");
+            if (plan.Warnings.Contains(PlanOverage))
+                plan.Notes.Add(kind.Name + "'s own settings let the user's sessions pay past the plan's limits (" + kind.Plan.OverageField + "). This task starts with that off; the user's own sessions do not.");
             if (!plan.VersionVerified)
                 plan.Notes.Add("This " + access.Runtime + " version" + (version == null ? " is unknown" : " (" + version + ") is outside the verified range") + "; the description may not fit it.");
             plan.Supported = true;
@@ -159,13 +163,17 @@ namespace AIMeter
         }
 
         /// <summary>
-        /// Structured warnings about a service's free models that a plugin must act on. OpenRouter: a :free request
-        /// that hits the free route's limit can be retried on a provider key the user linked (BYOK) and billed there,
-        /// which neither the catalogue price nor AI Meter can see.
+        /// Structured warnings about a candidate's cost. OpenRouter: a :free request that hits the free route's limit can
+        /// be retried on a provider key the user linked (BYOK) and billed there, which neither the catalogue price nor
+        /// AI Meter can see, so a plugin must watch each request's price. A plan agent whose own settings allow paid
+        /// usage past the plan: delegated tasks start with it off, so it is for the user to know, not a reason to stop.
         /// </summary>
-        internal static List<string> Warnings(string service)
+        internal static List<string> Warnings(RuntimeAccess access)
         {
-            return service == "openrouter" ? new List<string> { ByokFallback } : new List<string>();
+            var warnings = new List<string>();
+            if (access.Service == "openrouter") warnings.Add(ByokFallback);
+            if (access.PlanOverageOn) warnings.Add(PlanOverage);
+            return warnings;
         }
 
         /// <summary>

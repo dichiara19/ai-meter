@@ -135,6 +135,18 @@ namespace AIMeter
         public List<AgentPlanModel> Models = new List<AgentPlanModel>();
         public List<string> SignInArguments = new List<string>();
         public string SignInField, SignInValue, SignInText;
+        /// <summary>
+        /// The agent's own setting that lets its other sessions pay past the plan's limits ("overage_setting"): a
+        /// home-relative JSON file and the name of a true/false field; null when it has none. Its dispatch turns the
+        /// setting off for delegated tasks, so it only adds a warning (Dispatch.PlanOverage).
+        /// </summary>
+        public string OverageFile, OverageField;
+
+        /// <summary>Whether that setting is on in a home. A file that is missing or cannot be read says nothing: false.</summary>
+        public bool OverageOn(string home)
+        {
+            return OverageFile != null && OverageField != null && Json.Bool(Json.ParseFile(Path.Combine(home, OverageFile)), OverageField);
+        }
 
         public static AgentPlan FromJson(Dictionary<string, object> d)
         {
@@ -145,6 +157,14 @@ namespace AIMeter
                 SignInArguments = ServiceDefinition.Strings(signIn, "arguments").ToList(),
                 SignInField = Json.Str(signIn, "json_field"), SignInValue = Json.Str(signIn, "expect"), SignInText = Json.Str(signIn, "text"),
             };
+            var overage = Json.Obj(d, "overage_setting");
+            string file = Json.Str(overage, "file");
+            // Only a file inside the home, as for the agents' other files.
+            if (file != null && !file.Split('/', '\\').Contains(".."))
+            {
+                plan.OverageFile = RuntimeKind.Local(file);
+                plan.OverageField = Json.Str(overage, "field");
+            }
             // A model is its id, or an object with its id and the limits a source states for it.
             object list;
             var entries = d.TryGetValue("models", out list) ? list as IEnumerable : null;

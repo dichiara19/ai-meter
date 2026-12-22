@@ -278,22 +278,24 @@ namespace AIMeter
             return Regex.Replace(name, @"\s+and\s+", " + ", RegexOptions.IgnoreCase).Trim();
         }
 
-        /// <summary>The Usage.SignIn of a consumer Google AI plan reached through Antigravity CLI's Google OAuth sign-in.</summary>
+        /// <summary>The Usage.SignIn of a consumer Google account, on a Google AI plan or the free tier, reached through Antigravity CLI's Google OAuth sign-in.</summary>
         internal const string GoogleAiSignIn = "google_ai";
 
         /// <summary>
-        /// GoogleAiSignIn when loadCodeAssist, which AI Meter already calls once per run, shows a consumer Google AI
-        /// subscription: a paidTier whose id is a Google One AI tier ("g1-pro-tier", "g1-ultra-tier"), on an account
-        /// neither Google Cloud nor Workspace manages and without a project of the user's own. Null otherwise, also
-        /// for the free tier and for a failed call: anything unknown leaves the plan unconfirmed. The request itself
-        /// carries Antigravity CLI's own OAuth token (Token reads nothing else), so neither a Gemini API key nor ADC
-        /// can be behind it. Only these flags are read; the account's email in the same answer is not kept.
+        /// GoogleAiSignIn when loadCodeAssist, which AI Meter already calls once per run, shows a consumer Google
+        /// account: a paidTier whose id is a Google One AI tier ("g1-pro-tier", "g1-ultra-tier") or, without any
+        /// paidTier, the free tier ("free-tier"), whose quotas cost nothing. The account must be one neither Google
+        /// Cloud nor Workspace manages, without a project of the user's own. Null otherwise, also for a failed call:
+        /// anything unknown leaves the plan unconfirmed. The request itself carries Antigravity CLI's own OAuth token
+        /// (Token reads nothing else), so neither a Gemini API key nor ADC can be behind it. Only these flags are
+        /// read; the account's email in the same answer is not kept.
         /// </summary>
         internal static string SignInOf(Dictionary<string, object> load)
         {
-            var tier = Json.Obj(load, "paidTier");
+            var paid = Json.Obj(load, "paidTier");
+            var tier = paid ?? Json.Obj(load, "currentTier");
             string id = Json.Str(tier, "id");
-            if (id == null || !id.StartsWith("g1-", StringComparison.Ordinal)) return null;
+            if (id == null || !(paid != null ? id.StartsWith("g1-", StringComparison.Ordinal) : id == "free-tier")) return null;
             if (Json.Bool(load, "gcpManaged") || Json.Bool(load, "isWorkspaceUser") || Json.Bool(tier, "usesGcpTos") || Json.Bool(tier, "userDefinedCloudaicompanionProject")) return null;
             return GoogleAiSignIn;
         }

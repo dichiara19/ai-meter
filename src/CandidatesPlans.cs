@@ -29,7 +29,7 @@ namespace AIMeter
 
         /// <summary>
         /// The sign-in methods that show a plan: Claude's usage endpoint ("plan"), Codex's account/read ("chatgpt"),
-        /// Antigravity's loadCodeAssist showing a consumer Google AI plan ("google_ai").
+        /// Antigravity's loadCodeAssist showing a consumer Google account ("google_ai").
         /// </summary>
         private static readonly string[] PlanSignIns = { "plan", "chatgpt", AntigravityProvider.GoogleAiSignIn };
 
@@ -142,9 +142,10 @@ namespace AIMeter
         /// a model no group covers has no known room. One task at a time per plan, and the pool's leases and rate limits
         /// apply as for free pools.
         ///
-        /// Antigravity's AI credits cannot be checked here: its reading names the credit type a plan may use, not a
-        /// balance, and whether overage is on is a setting of the CLI, not of the account. Its dispatch turns them off
-        /// for every task (useG1Credits false in --settings), as Codex's forced_login_method keeps out an API key.
+        /// Antigravity's AI credits do not block it: its reading names the credit type a plan may use, not a balance,
+        /// and whether overage is on is a setting of the CLI, not of the account. Its dispatch turns them off for every
+        /// task (useG1Credits false in --settings), as Codex's forced_login_method keeps out an API key; when the user's
+        /// own setting is on, the candidate only carries a warning (Dispatch.PlanOverage).
         /// </summary>
         internal static PoolRoom PlanRoomOf(ProviderState provider, string service, string model, IDictionary<string, int> reserves, DateTime now,
             LeaseBook leases, out PlanRoom plan)

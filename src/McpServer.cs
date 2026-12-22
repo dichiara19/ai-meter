@@ -159,7 +159,7 @@ namespace AIMeter
                      "list has at no price: they may fail or stop, so ask the user before using one. With include_free_tier, also models that " +
                      "are priced but free within a daily allocation (Cloudflare Workers AI): a plugin must stop the agent when its " +
                      "priced requests reach the budget claim_capacity returns, so ask the user first. With include_plan and coordinator, also " +
-                     "Claude Code or Codex on a subscription plan the user allowed in Settings, drawing on room above the user's reserve, " +
+                     "Claude Code, Codex or Antigravity CLI on a subscription plan the user allowed in Settings, drawing on room above the user's reserve, " +
                      "never pay-as-you-go: billing included_in_plan, with the plan's windows. Nothing is started or reserved.",
                      new Dictionary<string, object>
                      {
@@ -173,7 +173,7 @@ namespace AIMeter
                          { "include_free_tier", Property("boolean", "Also accept free-tier models: priced, but free within a daily allocation the plugin must keep to with claim_capacity's budget. Off by default.") },
                          { "from", new Dictionary<string, object> { { "type", "string" }, { "enum", new List<object> { "windows", "wsl" } },
                              { "description", "Where the caller runs. For the same model, an agent in that place comes first, which avoids starting it through wsl.exe." } } },
-                         { "include_plan", Property("boolean", "Also accept capacity included in a subscription plan the user allowed in Settings: Claude Code on the Claude plan, Codex on the ChatGPT plan, with their own sign-in. Never pay-as-you-go: a plan with extra usage or credits on, or below the user's reserve, is excluded. Free models come first; a plan whose room is about to be lost at a reset comes before other plans. Ask the user first. Off by default.") },
+                         { "include_plan", Property("boolean", "Also accept capacity included in a subscription plan the user allowed in Settings: Claude Code on the Claude plan, Codex on the ChatGPT plan, Antigravity CLI on the Google account's quotas, with their own sign-in. Never pay-as-you-go: a plan with extra usage or credits on, or below the user's reserve, is excluded. Free models come first; a plan whose room is about to be lost at a reset comes before other plans. Ask the user first. Off by default.") },
                          { "coordinator", Property("string", "The service the caller itself runs on, such as claude or openai. A plan on that service saves nothing and is excluded (same_plan_as_coordinator); without it, every plan is excluded.") },
                          { "refresh", refresh("their limits") },
                          { "max_age_seconds", maxAge("their limits") },
@@ -949,7 +949,7 @@ namespace AIMeter
                 d["billing"] = Candidates.BillingOf(c);
                 if (c.Plan != null) d["plan"] = PlanJson(c.Plan);
                 if (c.Local != null) d["local"] = LocalJson(c);
-                var warnings = Dispatch.Warnings(c.Provider.Id);
+                var warnings = Dispatch.Warnings(c.Access);
                 if (Candidates.IsFreeTier(c.Model)) warnings.Add(FreeTierBudget);
                 if (c.Estimated != null) warnings.Insert(0, "best_effort");
                 if (warnings.Count > 0) d["warnings"] = warnings.Cast<object>().ToList();

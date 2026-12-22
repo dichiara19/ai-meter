@@ -25,6 +25,27 @@ namespace AIMeter
             test("A plan model must meet the task's context and reply size, and unknown limits fail a stated need", PlanNeeds);
             test("A dispatch refuses a model, workspace or distribution that could become an option or break a line, for every agent", UnsafeValues);
             test("Antigravity CLI on a Google AI plan draws only on its model's quota group, after local and free models", AntigravityPlan);
+            test("A plan agent's own overage setting is read from its home, and anything unreadable says nothing", OverageSetting);
+        }
+
+        private static void OverageSetting()
+        {
+            string home = Path.Combine(Settings.Folder, "agy-home-" + Guid.NewGuid().ToString("N"));
+            string file = Path.Combine(home, @".gemini\antigravity-cli\settings.json");
+            Directory.CreateDirectory(Path.GetDirectoryName(file));
+            var plan = Agents.Get("antigravity").Plan;
+            Assert(!plan.OverageOn(home), "A missing settings file turned the warning on.");
+            Action<string> write = text => File.WriteAllText(file, text, new UTF8Encoding(false));
+            write("{ \"model\": \"x\", \"useG1Credits\": true }");
+            Assert(plan.OverageOn(home), "useG1Credits on was not seen.");
+            write("{ \"useG1Credits\": false }");
+            Assert(!plan.OverageOn(home), "useG1Credits off was read as on.");
+            write("{ \"useG1Credits\": tru");
+            Assert(!plan.OverageOn(home), "A broken settings file turned the warning on.");
+            Assert(!Agents.Get("claude").Plan.OverageOn(home), "An agent that declares no such setting got one.");
+            var outside = RuntimeKind.FromJson("{ \"id\": \"other\", \"plan\": { \"service\": \"s\", \"sign_in\": { \"arguments\": [\"a\"], \"text\": \"t\" }, " +
+                "\"overage_setting\": { \"file\": \"../elsewhere.json\", \"field\": \"f\" } } }", "test");
+            Assert(outside.Plan != null && outside.Plan.OverageFile == null, "A file outside the home was accepted.");
         }
 
         /// <summary>loadCodeAssist as recorded for a Google AI Pro account, without its email and notices.</summary>
@@ -102,11 +123,28 @@ namespace AIMeter
             Assert(Candidates.PlanRoomOf(snapshot(pro).Providers.First(p => p.Id == "antigravity"), "antigravity", "argon-1", null, now, null, out plan).Blocking == "plan_usage_unknown",
                 "A model in no quota group was given room.");
 
-            // Without a confirmed consumer plan (no answer, the free tier, Cloud, Workspace, a project of one's own), no Gemini model is offered.
+            // The free tier has no paidTier: its quotas cost nothing, so it is offered with the same consent and reserves.
+            const string FreeLoad = "{ \"currentTier\": { \"id\": \"free-tier\" }, \"gcpManaged\": false }";
+            var free = Candidates.Select(snapshot(reading(FreeLoad)), scan, asking, now);
+            Assert(gemini.All(m => free.Chosen.Any(c => c.Provider.Id == "antigravity" && c.Model.Id == m)), "A free-tier Google sign-in was refused.");
+
+            // A setting that lets the user's own agy sessions spend AI credits is a warning, never a reason to leave the plan out.
+            Assert(Dispatch.Warnings(agy).Count == 0, "A plan agent without the setting got a warning.");
+            agy.PlanOverageOn = true;
+            Assert(Candidates.Select(snapshot(pro), scan, asking, now).Chosen.Any(c => c.Access == agy), "Overage on in the agent's own settings excluded the plan.");
+            var described = Dispatch.Describe(agy, gemini[0], null, @"C:\work", "windows", "Test-1", "1.6.1");
+            Assert(described.Supported && described.Warnings.SequenceEqual(new[] { "plan_overage_on_in_agent" }) && described.Notes.Any(n => n.Contains("useG1Credits")) &&
+                described.Arguments.Any(a => a.Contains("\"useG1Credits\":false")), "The overage warning, its note or the override that turns it off is missing.");
+            agy.PlanOverageOn = false;
+
+            // Without a confirmed consumer account (no answer, another tier, Cloud, Workspace, a project of one's own), no Gemini model is offered.
             var unconfirmed = new[]
             {
                 "{}",
-                "{ \"currentTier\": { \"id\": \"free-tier\" }, \"gcpManaged\": false }",
+                FreeLoad.Replace("\"gcpManaged\": false", "\"gcpManaged\": true"),
+                FreeLoad.Replace("\"gcpManaged\": false", "\"isWorkspaceUser\": true"),
+                FreeLoad.Replace("free-tier", "legacy-tier"),
+                "{ \"currentTier\": { \"id\": \"free-tier\" }, \"paidTier\": { \"id\": \"standard-tier\" } }",
                 ProLoad.Replace("\"gcpManaged\": false", "\"gcpManaged\": true"),
                 ProLoad.Replace("\"isWorkspaceUser\": false", "\"isWorkspaceUser\": true"),
                 "{ \"paidTier\": { \"id\": \"standard-tier\", \"usesGcpTos\": true, \"userDefinedCloudaicompanionProject\": true } }",

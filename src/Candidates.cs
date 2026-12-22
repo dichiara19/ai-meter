@@ -594,6 +594,7 @@ namespace AIMeter
             {
                 var access = PlanAccess(f.Item1.Plan.Service, f.Item1.Id, f.Item2.Distro != null ? "wsl" : "windows", f.Item2.Distro);
                 Locate(access, f.Item1, f.Item2, f.Item3, dirs[f.Item2]);
+                access.PlanOverageOn = f.Item1.Plan.OverageOn(f.Item2.Home);
                 scan.Access.Add(access);
             }
             scan.KeyDiscoveryOff = !findKeys;
@@ -782,6 +783,8 @@ namespace AIMeter
         public string Home;
         /// <summary>The agent draws on a subscription plan through its own sign-in, not on a key (ADR 0003).</summary>
         public bool Plan;
+        /// <summary>For a plan agent: its own settings let the user's sessions pay past the plan's limits (AgentPlan.OverageOn).</summary>
+        public bool PlanOverageOn;
         /// <summary>
         /// The agent is a copy AI Meter keeps (ADR 0004, ADR 0005), not an installation of the user's. ConfigFolder is
         /// its own configuration folder as the agent sees it (a Linux path inside WSL); ConfigFolderFromWindows is the
