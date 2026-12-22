@@ -13,8 +13,6 @@
 // report the coordinator has not read yet (ended_jobs). A report of an ended job counts as read.
 
 import { randomUUID } from "node:crypto";
-import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
 import * as claude from "./lib/claude.mjs";
 import * as jobs from "./lib/jobs.mjs";
 import { place, withMeter } from "./lib/meter.mjs";
@@ -27,7 +25,6 @@ const ANTIGRAVITY_RESULT_LIMIT = 8000;   // Antigravity CLI caps inline MCP resu
 const REQUEST_LIMIT_CHARACTERS = 1024 * 1024;   // A task is text; a longer line is refused, and the server goes on.
 let client = "unknown";
 const serverSession = randomUUID();
-const cli = join(dirname(fileURLToPath(import.meta.url)), "delegate.mjs");
 
 const text = (description) => ({ type: "string", description });
 const integer = (description) => ({ type: "integer", description });
@@ -44,9 +41,9 @@ const freeTier = (verb) => ({
 });
 const plan = (verb) => ({
   type: "boolean",
-  description: verb + " a coding agent on one of the user's subscription plans, never pay-as-you-go: Codex on the ChatGPT plan, Claude Code on the Claude plan, each with its own sign-in, only for plans the user allowed in AI Meter's Settings and never the plan this coordinator runs on. Local and free models come first; a plan whose room is about to be lost at a reset comes before other plans. Only with the user's agreement. Default false.",
+  description: verb + " a coding agent on one of the user's subscription plans, never pay-as-you-go: Codex on the ChatGPT plan, Claude Code on the Claude plan, Antigravity CLI on the Google account's quotas, each with its own sign-in, only for plans the user allowed in AI Meter's Settings and never the plan this coordinator runs on. Local and free models come first; a plan whose room is about to be lost at a reset comes before other plans. Only with the user's agreement. Default false.",
 });
-const coordinator = text("The service this coordinator runs on (claude or openai), when it is not Claude Code or Codex on its own plan: its plan is never used. Known from the client by default.");
+const coordinator = text("The service this coordinator runs on (claude, openai or antigravity), when it is not Claude Code, Codex or Antigravity CLI on its own plan: its plan is never used. Known from the client by default.");
 const bestEffort = (verb) => ({
   type: "boolean",
   description: verb + " best-effort candidates: models whose service states no price or capabilities, filled in from an agent's own model list. They may fail, stop or meet unstated limits. Only with the user's agreement. Default false.",
@@ -87,7 +84,7 @@ const TOOLS = [
   },
   {
     name: "delegate_result",
-    description: "A delegated job's report: status and duration, the plan window a plan task drew on (plan, plan_after), the agent's answer, what the agent did (activity: its tool calls, files written, commands and their results, to check the answer against), requests and tokens, the change made by a modify task, and why candidates were skipped. On a running job, follow next instead of calling it again.",
+    description: "A delegated job's report: status and duration, what the task drew on (candidate.billing) with the room before and after it (plan for a subscription plan, room for a free pool), the agent's answer, what the agent did (activity: its tool calls, files written, commands and their results, to check the answer against), requests and tokens, the change made by a modify task, and why candidates were skipped. On a running job, follow next instead of calling it again.",
     inputSchema: { type: "object", properties: { job_id: text("The job from delegate."), wait_seconds: waitSeconds }, required: ["job_id"] },
   },
   {
@@ -119,9 +116,6 @@ const TOOLS = [
 /** How long a wait may last: the seconds asked for, within 0 and the most an MCP call can hold. */
 const seconds = (value, fallback = 0) => Math.min(Math.max(value === undefined || value === null ? fallback : Number(value) || 0, 0), MAXIMUM_WAIT_SECONDS);
 
-/** A single-quoted word for a POSIX shell: Claude Code's Bash tool, Git Bash on Windows, and Antigravity's shell. */
-const quoted = (word) => "'" + String(word).replace(/'/g, "'\\''") + "'";
-
 const isAntigravity = (name) => {
   const lower = String(name || "").toLowerCase();
   return lower.includes("antigravity") || lower.includes("agy");
@@ -149,7 +143,7 @@ function nextFor(job, running = [job]) {
 function reportOf(job) {
   const result = report.full(job, jobs.root());
   if (jobs.hasEnded(job)) return result;
-  return { ...result, next: nextFor(job), wait_command: [process.execPath, cli, "wait", job.id].map(quoted).join(" ") };
+  return { ...result, next: nextFor(job), wait_command: claude.waitCommand([job.id]) };
 }
 
 async function call(name, rawArgs, session) {

@@ -29,6 +29,7 @@ export function full(job, jobsFolder) {
   if (job.client_request_id) report.client_request_id = job.client_request_id;
   if (job.reused) report.reused = true;   // An earlier call with the same client_request_id started this job.
   if (job.plan) report.plan = drewFrom(job);
+  if (job.room) report.room = poolRoom(job);
   if (job.summary) {
     const { answer, answer_truncated, activity, plan_after, ...counters } = job.summary;
     report.answer = answer;
@@ -62,7 +63,7 @@ export function full(job, jobsFolder) {
  * Where a plan task drew from (ADR 0003): the plan, the window that bound it and every window with the room left before
  * the task (when its lease was taken), the user's reserve and the reset, and, once it ended, the room after it, from
  * the agent's own events (Claude Code) or a fresh reading by AI Meter. The room after counts everything the account did
- * meanwhile, on any app or PC, so the difference is not this task's alone.
+ * meanwhile, on any app or PC, so the difference is not this task's alone. Only the windows the task's model draws on.
  */
 function drewFrom(job) {
   const plan = job.plan;
@@ -71,9 +72,21 @@ function drewFrom(job) {
     window: plan.binding_window,
     before: plan.windows,
     ...(job.plan_after ? { after: job.plan_after } : {}),
-    note: "Drawn from the " + plan.service + " plan's windows, not billed. The room after includes anything else this account used meanwhile.",
+    note: "Drawn from the " + plan.service + " plan's windows, not billed. The room after includes anything else this account used meanwhile." + readEarly(job),
   };
 }
+
+/**
+ * The room of the free pool a task drew on, before it (when its lease was taken) and after it: the tightest limit the
+ * service reports a count for (binding_limit, remaining out of limit) and, for a free tier, what is spendable.
+ */
+function poolRoom(job) {
+  const { pool, before, after } = job.room;
+  if (!before) return { pool, before: null, note: "The service does not report how much of this free pool is left." };
+  return { pool, before, ...(after ? { after } : {}), note: "The room after includes anything else this account used meanwhile." + readEarly(job) };
+}
+
+const readEarly = (job) => (job.room_read_early ? " AI Meter's latest reading is older than the end of this task, so the room after may not count it." : "");
 
 /**
  * list_candidates, without the per-model limit details the coordinator does not need to choose. Each candidate keeps
@@ -103,6 +116,7 @@ export function candidates(found) {
       max_output_tokens: c.limits?.per_request?.max_output_tokens?.value ?? c.estimated?.max_output_tokens ?? null,
       ...(c.rank?.why ? { why: c.rank.why } : {}),
       ...(c.billing ? { billing: c.billing } : {}),
+      ...(c.local ? { local: { server: c.local.server, unverified: c.local.unverified } } : {}),
       ...(c.plan ? { plan: { windows: c.plan.windows, binding_window: c.plan.binding_window, expiring: c.plan.expiring } } : {}),
       ...(warnings.length ? { warnings } : {}),
       ...(c.estimated ? { estimated: c.estimated } : {}),
@@ -206,7 +220,7 @@ function secondsBetween(start, end) {
 const jsonBytes = (value) => Buffer.byteLength(JSON.stringify(value), "utf8");
 
 /** Fields of a job report a coordinator needs to act on, whatever else is cut. */
-const ESSENTIAL = ["job_id", "status", "mode", "candidate", "created_at", "ended_at", "duration_seconds", "error", "next", "wait_command", "reused", "client_request_id", "counters", "plan", "next_step", "logs"];
+const ESSENTIAL = ["job_id", "status", "mode", "candidate", "created_at", "ended_at", "duration_seconds", "error", "next", "wait_command", "reused", "client_request_id", "counters", "plan", "room", "next_step", "logs"];
 
 /** A modify task's worktree in a few fields: where it is and the commands to review or discard it, with counts for the rest. */
 function shortWorktree(worktree) {

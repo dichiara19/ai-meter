@@ -26,6 +26,7 @@ namespace AIMeter
             test("A dispatch refuses a model, workspace or distribution that could become an option or break a line, for every agent", UnsafeValues);
             test("Antigravity CLI on a Google AI plan draws only on its model's quota group, after local and free models", AntigravityPlan);
             test("A plan agent's own overage setting is read from its home, and anything unreadable says nothing", OverageSetting);
+            test("get_limits names each plan window as a lease does, with the models it covers", WindowNames);
         }
 
         private static void OverageSetting()
@@ -46,6 +47,23 @@ namespace AIMeter
             var outside = RuntimeKind.FromJson("{ \"id\": \"other\", \"plan\": { \"service\": \"s\", \"sign_in\": { \"arguments\": [\"a\"], \"text\": \"t\" }, " +
                 "\"overage_setting\": { \"file\": \"../elsewhere.json\", \"field\": \"f\" } } }", "test");
             Assert(outside.Plan != null && outside.Plan.OverageFile == null, "A file outside the home was accepted.");
+        }
+
+        private static void WindowNames()
+        {
+            var now = DateTime.Now;
+            var snap = Fixture(now);
+            var claude = snap.Providers.First(p => p.Id == "claude").Usage;
+            claude.Windows.Add(new UsageWindow { Label = "Week", Suffix = "Opus", Short = "m", Used = 90, ResetsAt = now.AddDays(2), StartedAt = now.AddDays(-5) });
+            claude.Windows.Add(new UsageWindow { Label = "Month", Short = UsageWindow.ShortMonth, Used = 5 });
+            var gemini = AntigravityProvider.Parse(QuotaSummary(now));
+            snap.Providers.Add(new ProviderState { Id = "antigravity", Name = "Antigravity", Usage = gemini });
+            var server = new McpServer(() => snap, () => false);
+            Func<string, List<string>> names = service => ((IList)((IList)Call(server, "get_limits", "{\"service\":\"" + service + "\"}")["services"]).OfType<Dictionary<string, object>>()
+                .Single()["limits"]).OfType<Dictionary<string, object>>().Select(l => (Json.Str(l, "window") ?? "-") + "/" + (Json.Str(l, "models") ?? "all")).ToList();
+            Assert(names("claude").SequenceEqual(new[] { "5h/all", "7d/all", "7d/Opus", "-/all" }), "Claude's windows are named wrongly: " + string.Join(", ", names("claude")));
+            // The first weekly window belongs to the other group: only its models tell a Gemini task's window apart.
+            Assert(names("antigravity").SequenceEqual(new[] { "5h/Gemini", "7d/Claude + GPT", "7d/Gemini" }), "Antigravity's windows do not name their group: " + string.Join(", ", names("antigravity")));
         }
 
         /// <summary>loadCodeAssist as recorded for a Google AI Pro account, without its email and notices.</summary>

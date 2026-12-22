@@ -13,10 +13,10 @@ const BACKGROUND_LIMIT_MS = 2 * 60 * 60 * 1000;   // The most Claude Code's Bash
 const SETTLING_SECONDS = 300;   // A job's own timeout starts with its worker; ending and settling it take a little more.
 const cli = join(dirname(fileURLToPath(import.meta.url)), "..", "delegate.mjs");
 
-/** A single-quoted word for a POSIX shell: Claude Code's Bash tool, Git Bash on Windows included. */
+/** A single-quoted word for a POSIX shell: Claude Code's Bash tool, Git Bash on Windows included, and Antigravity's shell. */
 const quoted = (word) => "'" + String(word).replace(/'/g, "'\\''") + "'";
 
-/** The command that ends as soon as one of these jobs ends and prints the reports of those that ended. */
+/** The command that ends as soon as one of these jobs ends and prints the reports of those that ended, for any coordinator. */
 export const waitCommand = (ids) => [process.execPath, cli, "wait", ...ids].map(quoted).join(" ");
 
 /** Bash's timeout, in milliseconds, for a background wait on these jobs: past the longest one's own timeout. */

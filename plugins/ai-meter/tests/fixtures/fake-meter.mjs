@@ -3,7 +3,9 @@
 // ("runtime@where"), the describe_dispatch errors by "runtime@where", the pools that refuse leases, the warnings,
 // the runtimes found and unsupported, the best-effort candidates (returned only with include_best_effort, counted
 // otherwise), the free-tier candidates (returned only with include_free_tier) and the budget a lease grants, the
-// tools it never answers (`silent`, as a relay that stays up but hangs), and how each fake agent behaves. A describe
+// tools it never answers (`silent`, as a relay that stays up but hangs), the room of a free pool when its lease is taken
+// (`headroom`), what get_limits answers (`limits`, `free_pools`, `read_at`), a plan's windows (`plan_windows`) and how
+// each fake agent behaves. A describe
 // with managed: true is answered as AI Meter's managed Pi, on Windows or inside WSL (see managedDispatch for git_bash,
 // pi_config and the copy inside WSL); runtimes carries scenario.found, managed_runtimes and environment.
 
@@ -67,11 +69,19 @@ const tools = {
     if ((scenario.refuse || []).includes(pool)) return { refused: true, pool, headroom: { blocking: { reason: onPlan ? "plan_reserve" : "leased" } } };
     return {
       lease_id: "lease-" + ++leases, pool, expires_at: "2026-11-02T12:00:00+01:00", ...(scenario.budget ? { budget: scenario.budget } : {}),
-      ...(onPlan ? { billing: "included_in_plan", plan: { service: args.service, binding_window: "5h", windows: PLAN_WINDOWS, expiring: false } } : {}),
+      ...(onPlan ? { billing: "included_in_plan", plan: { service: args.service, binding_window: "5h", windows: scenario.plan_windows || PLAN_WINDOWS, expiring: false } } : {}),
+      ...(scenario.headroom ? { billing: "free", headroom: scenario.headroom } : {}),
     };
   },
   release_capacity: (args) => ({ lease_id: args.lease_id, released: true }),
-  get_limits: (args) => ({ services: [{ service: args.service, read_at: "2026-11-02T14:00:00+01:00", limits: [{ name: "Session 5 h", kind: "5h", remaining_percent: 55, resets_at: "2026-11-02T15:00:00+01:00" }] }] }),
+  get_limits: (args) => ({
+    services: [{
+      service: args.service,
+      read_at: scenario.read_at || "2026-11-02T14:00:00+01:00",
+      limits: scenario.limits || [{ name: "Session 5 h", kind: "5h", window: "5h", used_percent: 45, remaining_percent: 55, resets_at: "2026-11-02T15:00:00+01:00" }],
+      ...(scenario.free_pools ? { free_pools: scenario.free_pools } : {}),
+    }],
+  }),
 };
 
 /**

@@ -270,6 +270,8 @@ namespace AIMeter
             var claim = Call(server, "claim_capacity", candidate + ",\"client\":\"claude-code\"}");
             string id = Json.Str(claim, "lease_id");
             Assert(id != null && Json.Str(claim, "pool") == "openrouter:free" && Json.Str(claim, "coverage") == "ai_meter_leases_only", "A lease was not granted.");
+            Assert(Json.Str(claim, "billing") == "free" && Json.Obj(claim, "headroom") != null && !Json.Obj(claim, "headroom").ContainsKey("remaining_share"),
+                "A lease does not state its billing and room, or claims a share nobody reported.");
             var again = Call(server, "claim_capacity", candidate + "}");
             Assert(Json.Bool(again, "refused") && Json.Str(Json.Obj(Json.Obj(again, "headroom"), "blocking"), "reason") == "leased", "A full pool granted a second lease.");
 
@@ -283,6 +285,21 @@ namespace AIMeter
             Assert(Call(server, "release_capacity", "{\"lease_id\":\"" + id + "\",\"outcome\":\"great\"}").ContainsKey("error"), "An unknown outcome was accepted.");
             limits = Json.Obj(((IList)Call(server, "list_free_models", "{}")["models"]).OfType<Dictionary<string, object>>().Single(), "limits");
             Assert(Json.Num(Json.Obj(limits, "observed"), "requests_today") == 3 && Json.Num(Json.Obj(limits, "headroom"), "leased") == 0, "The release did not reach the counters.");
+
+            // With a count from the service, the lease gives the room before the task and get_limits the room after it.
+            var catalogue = snap.Providers.First(p => p.Id == "openrouter").Catalogue;
+            Func<Dictionary<string, object>> service = () => ((IList)Call(server, "get_limits", "{\"service\":\"openrouter\"}")["services"]).OfType<Dictionary<string, object>>().Single();
+            Assert(!service().ContainsKey("free_pools"), "get_limits listed a pool whose use nobody reports.");
+            var daily = new RateLimit { Metric = "requests_per_day", Limit = 50, Used = 12, Remaining = 38, Scope = "account", Source = "provider_reported" };
+            catalogue.Rates.Add(daily);
+            var before = Json.Obj(Call(server, "claim_capacity", candidate + "}"), "headroom");
+            Assert(Json.Num(before, "remaining") == 38 && Json.Num(before, "limit") == 50 && Json.Str(before, "binding_limit") == "requests_per_day" && Json.Num(before, "remaining_share") == 0.76,
+                "The lease does not say how much of the pool was left.");
+            daily.Used = 50;
+            daily.Remaining = 0;
+            var pool = ((IList)service()["free_pools"]).OfType<Dictionary<string, object>>().Single();
+            Assert(Json.Str(pool, "pool") == "openrouter:free" && Json.Num(pool, "remaining") == 0 && Json.Str(Json.Obj(pool, "blocking"), "reason") == "exhausted",
+                "get_limits does not show the used-up pool.");
         }
     }
 }

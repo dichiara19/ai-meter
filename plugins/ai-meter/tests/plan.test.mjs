@@ -18,6 +18,7 @@ const here = dirname(fileURLToPath(import.meta.url));
 const agent = join(here, "fixtures", "fake-agent.mjs");
 const codex = { service: "openai", model: "gpt-a", runtime: { name: "codex", where: "wsl" }, pool: "openai:plan", billing: "included_in_plan" };
 const claude = { service: "claude", model: "sonnet", runtime: { name: "claude", where: "wsl" }, pool: "claude:plan", billing: "included_in_plan" };
+const free = { service: "openrouter", model: "z/large:free", runtime: { name: "pi", where: process.platform === "win32" ? "windows" : "wsl" }, pool: "openrouter:free", billing: "free" };
 const antigravity = { service: "antigravity", model: "gemini-4-hydrogen-low", runtime: { name: "antigravity", where: "wsl" }, pool: "antigravity:plan", billing: "included_in_plan" };
 
 function setUp(scenario) {
@@ -180,6 +181,74 @@ test("Claude Code's own windows are the room after the task, without asking AI M
   assert.equal(calls().find((c) => c.tool === "list_candidates").arguments.coordinator, "openai");
   assert.deepEqual(job.plan_after.map((w) => w.source), ["agent", "agent"]);
   assert.equal(calls().some((c) => c.tool === "get_limits"), false);
+});
+
+test("a plan task's room after is that of the windows its model draws on, not another group's", async () => {
+  const reset = "2026-11-02T15:00:00+01:00";
+  const { workspace } = setUp({
+    candidates: [antigravity],
+    plan_windows: [{ window: "5h", models: "Gemini", remaining_percent: 82, reserve_percent: 40, resets_at: reset }, { window: "7d", models: "Gemini", remaining_percent: 91, reserve_percent: 25, resets_at: reset }],
+    limits: [
+      { name: "Session 5 h Gemini", kind: "5h", window: "5h", models: "Gemini", used_percent: 20, remaining_percent: 80, resets_at: reset },
+      // The first weekly window is the other group's: its kind alone would pass for the task's.
+      { name: "Week Claude + GPT", kind: "7d", window: "7d", models: "Claude + GPT", used_percent: 100, remaining_percent: 0, resets_at: reset },
+      { name: "Week Gemini", kind: "m", window: "7d", models: "Gemini", used_percent: 10.04, remaining_percent: 0, capped_by: "x", resets_at: reset },
+    ],
+    read_at: "2999-01-01T00:00:00+01:00",
+  });
+  const job = await jobs.wait(jobs.start({ task: "x", workspace, client: "claude-code", allow_plan: true }).id, 20);
+  assert.equal(job.status, "completed", job.error);
+  const { plan } = report.full(job, jobs.root());
+  assert.deepEqual(plan.after.map((w) => [w.window, w.models, w.remaining_percent]), [["5h", "Gemini", 80], ["7d", "Gemini", 90]]);
+  assert.doesNotMatch(plan.note, /older than the end/);
+});
+
+test("a task on a free pool reports its billing and the room before and after it", async () => {
+  const headroom = { blocking: null, can_start_now: true, max_new_jobs_now: 1, leased: 0, remaining_share: 0.76, binding_limit: "requests_per_day", remaining: 38, limit: 50 };
+  const { workspace, calls } = setUp({
+    candidates: [free], headroom, read_at: "2999-01-01T00:00:00+01:00",
+    free_pools: [{ pool: "other:free", ...headroom, remaining: 1 }, { pool: "openrouter:free", ...headroom, remaining_share: 0.7, remaining: 35 }],
+  });
+  const job = await jobs.wait(jobs.start({ task: "x", workspace, client: "claude-code" }).id, 20);
+  assert.equal(job.status, "completed", job.error);
+  const full = report.full(job, jobs.root());
+  assert.equal(full.candidate.billing, "free");
+  assert.deepEqual(full.room.before, { remaining_share: 0.76, binding_limit: "requests_per_day", remaining: 38, limit: 50 });
+  assert.deepEqual(full.room.after, { remaining_share: 0.7, binding_limit: "requests_per_day", remaining: 35, limit: 50, read_at: "2999-01-01T00:00:00+01:00" });
+  assert.doesNotMatch(full.room.note, /older than the end/);
+  const order = calls().map((c) => c.tool);
+  assert.ok(order.indexOf("release_capacity") < order.indexOf("get_limits"), "the slot is freed before the room is read again");
+});
+
+test("a room read before the task ended says so, and an unknown room is never made up", async () => {
+  const headroom = { blocking: null, leased: 0, remaining_share: 0.5, binding_limit: "requests_per_day", remaining: 25, limit: 50 };
+  const early = setUp({ candidates: [free], headroom, free_pools: [{ pool: "openrouter:free", ...headroom }] });
+  const stale = await jobs.wait(jobs.start({ task: "x", workspace: early.workspace, client: "claude-code" }).id, 20);
+  assert.match(report.full(stale, jobs.root()).room.note, /older than the end of this task/);
+
+  const unknown = setUp({ candidates: [free], headroom: { blocking: null, leased: 0 } });
+  const job = await jobs.wait(jobs.start({ task: "x", workspace: unknown.workspace, client: "claude-code" }).id, 20);
+  const { room } = report.full(job, jobs.root());
+  assert.equal(room.before, null);
+  assert.equal(room.after, undefined);
+  assert.match(room.note, /does not report/);
+  assert.equal(unknown.calls().some((c) => c.tool === "get_limits"), false, "nothing to compare: the service is not asked");
+});
+
+test("a reading that fails after the task leaves the room after out, and the task completed", async () => {
+  const { workspace } = setUp({ candidates: [free], headroom: { remaining_share: 0.5, binding_limit: "requests_per_day", remaining: 25, limit: 50 }, limits: [], free_pools: [] });
+  const job = await jobs.wait(jobs.start({ task: "x", workspace, client: "claude-code" }).id, 20);
+  assert.equal(job.status, "completed", job.error);
+  assert.equal(report.full(job, jobs.root()).room.after, undefined);
+});
+
+test("delegate_candidates says which facts of a local model nobody has confirmed", () => {
+  const found = report.candidates({
+    candidates: [{ service: "qwen4-locale", model: "qwen4", runtime: { name: "pi", where: "wsl" }, pool: "local:8800", billing: "local", local: { server: "llama-swap", port: 8800, unverified: ["tools"], note: "n" } }],
+    pools: [], excluded: [], runtimes: {},
+  });
+  assert.equal(found.candidates[0].billing, "local");
+  assert.deepEqual(found.candidates[0].local, { server: "llama-swap", unverified: ["tools"] });
 });
 
 test("a plan agent signed in with an API key is skipped before its lease, and never started", async () => {

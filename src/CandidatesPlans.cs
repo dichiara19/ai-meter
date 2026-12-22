@@ -161,13 +161,11 @@ namespace AIMeter
 
             foreach (var w in u.Windows.Where(x => x.HasPercent && x.Spent == null && !x.Hidden))
             {
-                bool own = w.Short == UsageWindow.ShortFiveHours || w.Short == UsageWindow.ShortWeek;
-                if (u.QuotaGroups ? !InGroup(w.Suffix, model) : !own && !(w.Short == "m" && ForModel(w.Suffix, model))) continue;
-                var length = w.Length;
-                string kind = w.Short == UsageWindow.ShortFiveHours || (length.HasValue && length.Value <= TimeSpan.FromHours(5)) ? UsageWindow.ShortFiveHours : UsageWindow.ShortWeek;
+                if (u.QuotaGroups ? !InGroup(w.Suffix, model) : !PlanWide(w) && !(w.Short == "m" && ForModel(w.Suffix, model))) continue;
+                string kind = WindowOf(w) ?? UsageWindow.ShortWeek;
                 plan.Windows.Add(new PlanWindow
                 {
-                    Window = kind, Model = own && !u.QuotaGroups ? null : w.Suffix, RemainingPercent = w.Remaining, ReservePercent = ReserveOf(reserves, service, kind), ResetsAt = w.ResetsAt,
+                    Window = kind, Model = ModelsOf(u, w), RemainingPercent = w.Remaining, ReservePercent = ReserveOf(reserves, service, kind), ResetsAt = w.ResetsAt,
                 });
             }
             // A plan-wide window must be known; with quota groups, a window of the model's own group.
@@ -189,6 +187,24 @@ namespace AIMeter
             if (leases != null) ApplyLeases(room, leases, PlanPool(service), now);
             return room;
         }
+
+        /// <summary>Whether a window is one of the account's main ones, "5h" or "7d", rather than one kept for some models.</summary>
+        private static bool PlanWide(UsageWindow w) { return w.Short == UsageWindow.ShortFiveHours || w.Short == UsageWindow.ShortWeek; }
+
+        /// <summary>
+        /// The plan window a usage window is, "5h" or "7d", by its kind or its length; null for any other length. With
+        /// ModelsOf, it names the same window in a plan candidate, a lease and get_limits, so a plugin can compare them.
+        /// </summary>
+        internal static string WindowOf(UsageWindow w)
+        {
+            if (PlanWide(w)) return w.Short;
+            var length = w.Length;
+            if (!length.HasValue) return null;
+            return length.Value <= TimeSpan.FromHours(5) ? UsageWindow.ShortFiveHours : Math.Abs((length.Value - TimeSpan.FromDays(7)).TotalDays) < 1 ? UsageWindow.ShortWeek : null;
+        }
+
+        /// <summary>The models a window covers, as the service names them: null for a window that covers all of them.</summary>
+        internal static string ModelsOf(Usage u, UsageWindow w) { return PlanWide(w) && !u.QuotaGroups ? null : w.Suffix; }
 
         private static PoolRoom Block(PoolRoom room, string reason, DateTime? until = null)
         {

@@ -271,6 +271,8 @@ namespace AIMeter
                 var tightest = known.OrderBy(r => r.Remaining.Value / r.Limit.Value).First();
                 room.Ratio = Math.Max(0, tightest.Remaining.Value / tightest.Limit.Value);
                 room.BindingMetric = tightest.Metric;
+                room.Remaining = tightest.Remaining;
+                room.Limit = tightest.Limit;
             }
             if (leases != null && pool != null) ApplyLeases(room, leases, pool, now);
             return room;
@@ -844,6 +846,8 @@ namespace AIMeter
         public DateTime? Until;
         public int MaxNewJobs, Leased;
         public double? Ratio;
+        /// <summary>The binding limit in its own unit, such as requests per day; null when unknown, and for a plan, whose windows are shares.</summary>
+        public double? Remaining, Limit;
         /// <summary>A free tier's budget, when the pool has one.</summary>
         public Budget Budget;
         public bool CanStart { get { return Blocking == null && MaxNewJobs > 0; } }

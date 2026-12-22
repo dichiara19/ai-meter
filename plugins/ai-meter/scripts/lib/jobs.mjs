@@ -505,7 +505,9 @@ async function choose(job, signal) {
       }
       if (lease.budget) job.budget = lease.budget;
       if (lease.plan) job.plan = lease.plan;   // The plan's windows when the lease was taken: where the task draws from.
-      job.candidate = { ...which, pool: c.pool, ...(c.bestEffort ? { best_effort: true } : {}), ...(onPlan ? { billing: "included_in_plan" } : {}) };
+      // A free pool's room before the task (before is null when its service reports no count); a local model draws on none.
+      if (lease.headroom) job.room = { pool: lease.pool, before: roomOf(lease.headroom) };
+      job.candidate = { ...which, pool: c.pool, ...(c.bestEffort ? { best_effort: true } : {}), ...(c.billing ? { billing: c.billing } : {}) };
       if (c.estimated) job.estimated = c.estimated;
       job.lease_id = lease.lease_id;
       const warnings = [...new Set([...(c.warnings || []), ...(plan.warnings || [])])];
@@ -666,6 +668,7 @@ async function runAgent(job, chosen, task, signal, guard) {
     summary.answer_truncated = true;
   }
   job.exit_code = exitCode;
+  const agentEndedAt = Date.now();
   if (guard.withheld) {
     job.summary = withheldSummary(summary);
     if (job.worktree) job.worktree = { ...job.worktree, withheld: true };
@@ -686,8 +689,9 @@ async function runAgent(job, chosen, task, signal, guard) {
   } catch (error) {
     job.release_error = error.message;
   }
-  // The room a plan task left: Claude Code reports it in its own events; otherwise AI Meter reads the plan again.
-  if (job.candidate?.billing === "included_in_plan") job.plan_after = summary.plan_after || (await planWindowsNow(job.candidate.service));
+  // Claude Code reports the room its plan has left in its own events; otherwise AI Meter reads the service again.
+  if (summary.plan_after) job.plan_after = summary.plan_after;
+  else await readRoomAfter(job, summary.outcome, agentEndedAt);
   job.status = summary.outcome;
   if (summary.outcome !== "completed") job.error = summary.error;
   if (guard.withheld) job.error = withheldError(guard.withheld);
@@ -742,23 +746,61 @@ async function removeSnapshotPatiently(snapshot) {
 }
 
 /**
- * A plan's 5-hour and weekly windows as AI Meter reads them now (get_limits with a fresh reading), or null when they
- * cannot be read. They include anything else the account used meanwhile, on any app or PC. AI Meter does not read a
- * service more often than its minimum interval (Codex: every few minutes), so read_at says how new the reading is: one
- * older than the task shows the room before it.
+ * Record the room the task left (job.plan_after or job.room.after), from a fresh reading by AI Meter (get_limits), when
+ * the room before it is known. It includes anything else the account used meanwhile, on any app or PC. AI Meter does
+ * not read a service more often than its minimum interval, so the reading can be older than the task's end and miss its
+ * use: read_at says how new it is, and job.room_read_early that it is older. Not for a cancelled task, whose coordinator
+ * is waiting for the cancellation. A reading that fails leaves the room after unknown, never the job failed.
  */
-async function planWindowsNow(service) {
+async function readRoomAfter(job, outcome, agentEndedAt) {
+  const onPlan = job.candidate.billing === "included_in_plan";
+  if (outcome === "cancelled" || !(onPlan ? job.plan?.windows : job.room?.before)) return;
+  let entry;
   try {
+    const { service } = job.candidate;
     const found = await withMeter((meter) => meter.call("get_limits", { service, refresh: true }));
-    const entry = (found.services || []).find((s) => s.service === service || s.id === service);
-    const windows = (entry?.limits || []).filter((l) => (l.kind === "5h" || l.kind === "7d") && typeof l.remaining_percent === "number");
-    if (!windows.length) return null;
-    return windows.map((l) => ({
-      window: l.kind, remaining_percent: l.remaining_percent, ...(l.resets_at ? { resets_at: l.resets_at } : {}), source: "ai_meter", ...(entry.read_at ? { read_at: entry.read_at } : {}),
-    }));
+    entry = (found.services || []).find((s) => s.service === service || s.id === service);
   } catch {
-    return null;
+    return;
   }
+  if (!entry) return;
+  const readAt = entry.read_at ? { read_at: entry.read_at } : {};
+  if (onPlan) {
+    const windows = windowsAfter(job.plan.windows, entry.limits || []);
+    if (!windows.length) return;
+    job.plan_after = windows.map((w) => ({ ...w, source: "ai_meter", ...readAt }));
+  } else {
+    const after = roomOf((entry.free_pools || []).find((p) => p.pool === job.room.pool));
+    if (!after) return;
+    job.room.after = { ...after, ...readAt };
+  }
+  // Times are given to the second.
+  if (entry.read_at && Date.parse(entry.read_at) < Math.floor(agentEndedAt / 1000) * 1000) job.room_read_early = true;
+}
+
+/**
+ * The windows a plan task drew on, as limits states them now: each by its length and the models it covers, since a plan
+ * can have a window per model group (Antigravity) or model (Claude's Opus) and another group's says nothing about this
+ * task. used_percent is the window's own; remaining_percent can be capped by a tighter one. An AI Meter from before
+ * window and models existed names its main windows in kind.
+ */
+function windowsAfter(before, limits) {
+  const lengthOf = (limit) => limit.window ?? (limit.kind === "5h" || limit.kind === "7d" ? limit.kind : null);
+  return before.flatMap((w) => {
+    const now = limits.find((l) => lengthOf(l) === w.window && (l.models ?? null) === (w.models ?? null) && typeof l.used_percent === "number");
+    if (!now) return [];
+    return [{ ...pick(w, ["window", "models"]), remaining_percent: Math.round((100 - now.used_percent) * 10) / 10, ...pick(now, ["resets_at"]) }];
+  });
+}
+
+/** What a pool has left, from its headroom: the share and count of its tightest limit, and a free tier's budget. Null when no count is known. */
+function roomOf(headroom) {
+  if (typeof headroom?.remaining_share !== "number") return null;
+  const { budget } = headroom;
+  return {
+    ...pick(headroom, ["remaining_share", "binding_limit", "remaining", "limit"]),
+    ...(budget ? pick(budget, ["spendable", "unit"]) : {}),
+  };
 }
 
 function release(leaseId, outcome) {

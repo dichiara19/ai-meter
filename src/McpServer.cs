@@ -115,7 +115,7 @@ namespace AIMeter
             return new List<object>
             {
                 Tool("get_limits", "Usage limits of each service the user turned on in AI Meter: percentage used, when each limit resets, " +
-                     "the forecast time it runs out at the current pace, and spending against money limits. remaining_percent is the room that can be used: " +
+                     "the forecast time it runs out at the current pace, and spending against money limits; free_pools gives the room of free pools whose service reports a count. remaining_percent is the room that can be used: " +
                      "a model's limit inside a tighter plan limit reports the plan's room and names it in capped_by. freshness tells how recent each service's reading is.",
                      new Dictionary<string, object> { { "service", service }, { "refresh", refresh("their limits") }, { "max_age_seconds", maxAge("their limits") } }, true),
                 Tool("list_sessions", "Running and recent sessions of AI apps and coding agents (Claude, Codex, Copilot, Pi, OpenCode and others), " +
@@ -484,7 +484,7 @@ namespace AIMeter
             };
         }
 
-        private static List<object> Limits(IEnumerable<ProviderState> providers)
+        private List<object> Limits(IEnumerable<ProviderState> providers)
         {
             var list = new List<object>();
             foreach (var p in providers)
@@ -499,15 +499,40 @@ namespace AIMeter
                     entry["extra_usage_on"] = p.Usage.ExtraActive;
                     entry["limits"] = p.Usage.Windows.Where(w => !w.Hidden).Select(w => (object)Limit(p.Usage, w)).ToList();
                 }
+                if (p.Catalogue != null)
+                {
+                    var pools = FreePools(p);
+                    if (pools.Count > 0) entry["free_pools"] = pools;
+                }
                 list.Add(entry);
             }
             return list;
+        }
+
+        /// <summary>
+        /// The room of a service's free pools whose limits it reports a count for, such as OpenRouter's free requests of
+        /// the day, so that a plugin can say what a task left. Pools without a known count are left out: unknown is not room.
+        /// </summary>
+        private List<object> FreePools(ProviderState p)
+        {
+            var now = DateTime.Now;
+            return p.Catalogue.Models.Select(m => p.Catalogue.PoolOf(m)).Where(pool => pool != null).Distinct().Select(pool =>
+            {
+                var room = Candidates.Room(p.Id, p.Catalogue.Rates, now, leases, pool, Candidates.BudgetOf(p.Catalogue, leases, pool, now));
+                if (!room.Ratio.HasValue) return null;
+                var d = RoomJson(room);
+                d["pool"] = pool;
+                return (object)d;
+            }).Where(d => d != null).ToList();
         }
 
         private static Dictionary<string, object> Limit(Usage usage, UsageWindow w)
         {
             var d = new Dictionary<string, object> { { "name", w.Suffix == null ? w.Label : w.Label + " " + w.Suffix } };
             if (w.Short != null) d["kind"] = w.Short;
+            string window = w.HasPercent ? Candidates.WindowOf(w) : null, models = Candidates.ModelsOf(usage, w);
+            if (window != null) d["window"] = window;
+            if (models != null) d["models"] = models;
             if (w.HasPercent)
             {
                 d["used_percent"] = Math.Round(w.Used, 1);
@@ -678,6 +703,7 @@ namespace AIMeter
             {
                 d["remaining_share"] = Math.Round(room.Ratio.Value, 3);
                 d["binding_limit"] = room.BindingMetric;
+                if (room.Remaining.HasValue) { d["remaining"] = room.Remaining.Value; d["limit"] = room.Limit; }
             }
             if (room.Budget != null) d["budget"] = BudgetJson(room.Budget);
             return d;
@@ -790,7 +816,8 @@ namespace AIMeter
                 var lease = room.Blocking != null ? null : leases.Claim(pool, service, model, runtime, Json.Str(args, "client"), (int)(Json.Num(args, "ttl_seconds") ?? 0), room.MaxNewJobs, now);
                 if (lease == null)
                     return ToolResult(new Dictionary<string, object> { { "refused", true }, { "pool", pool }, { "headroom", RoomJson(Candidates.Room(service, provider.Catalogue.Rates, now, leases, pool, budget)) } }, false);
-                var claimed = new Dictionary<string, object> { { "lease_id", lease.Id }, { "pool", pool }, { "expires_at", Time(lease.ExpiresAtUtc.ToLocalTime()) }, { "coverage", "ai_meter_leases_only" } };
+                var claimed = new Dictionary<string, object> { { "lease_id", lease.Id }, { "pool", pool }, { "expires_at", Time(lease.ExpiresAtUtc.ToLocalTime()) }, { "coverage", "ai_meter_leases_only" },
+                    { "billing", Candidates.IsFreeTier(free) ? Candidates.FreeTier : Candidates.BillingFree }, { "headroom", RoomJson(room) } };
                 if (budget != null) claimed["budget"] = BudgetJson(budget);
                 return ToolResult(claimed, false);
             }
