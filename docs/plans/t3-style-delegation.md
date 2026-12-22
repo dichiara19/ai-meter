@@ -1,6 +1,6 @@
 # Delegation modelled on T3 Code: findings and plan
 
-- **Status:** draft for the maintainer, 2026-12-21. Nothing here is decided until the maintainer agrees.
+- **Status:** agreed by the maintainer on 2026-12-21; parts 0 to 5 are on the branch. [ADR 0007](../adr/0007-delegation-without-polling.md) records what was decided. This document is the plan as it was written, before the work: *Where AI Meter stands* describes plugin 0.3.0.
 - **Branch:** `feat/delegation-orchestrator`, from `main` at `398f3b0`.
 - **Sources:** T3 Code at `pingdotgg/t3code@5d686d07` (MIT), read in three digests under [`research/`](research/):
   - [the tool contract](research/t3-01-tool-contract.md);
@@ -79,6 +79,7 @@ The existing tool names are a public contract, so they stay. They gain T3's sema
   - it returns the same shape as `delegate`, with `usage`: the pool's or plan's room before and after;
   - reading a finished result marks it delivered;
   - every result of the server also carries `ended_since_last_call`, the session's undelivered ends in short form.
+  - As built: `ended_since_last_call` is named `ended_jobs`, and `usage` is `plan` for a subscription plan and `room` for a free pool.
 - `delegate_wait` is new, and is also the background waiter's command (`ai-meter-delegate wait`). It waits on one or more tasks for at most 45 s through MCP, or without a limit from the shell. It returns `next` when it times out.
 - `delegate_cancel` and `delegate_status` are unchanged.
 
@@ -120,9 +121,9 @@ Each session starts by reading its CLI's sources:
 
 Narrow, self-contained reads go to the local Qwen4 (`pi`, `qwen4-locale/qwen4`), which costs nothing.
 
-## Open questions for the maintainer
+## Questions the maintainer answered (2026-12-21)
 
-1. Keep the current tool names and extend them (recommended, since they are a public contract), or move to T3's names?
-2. Is the default order (local, free, plan about to reset, plan with consent) right?
-3. Parts 1–2 first in this worktree, then 3–5 in parallel?
-4. Each session: a child of this thread through T3 Code's `delegate_task` (worktree isolation), or a separate thread you follow yourself?
+1. The tool names stay and are extended.
+2. The order is local, free, plan about to reset, other plans with consent.
+3. Parts 1 and 2 first in this worktree, then 3 to 5 in parallel.
+4. Each session is a child of the main thread, in its own worktree.

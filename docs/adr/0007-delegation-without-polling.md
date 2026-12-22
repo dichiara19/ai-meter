@@ -29,10 +29,10 @@ A server added with `claude mcp add`, `codex mcp add` or `agy mcp add` does not 
 1. **No polling.**
    - A report of a job still running carries `next`, one sentence saying what to do instead of asking again.
    - It also carries `wait_command`, a command (`delegate.mjs wait <job>`) that ends when the job does and prints its report.
-   - Coordinators that wake when a background command ends are told to run it in the background: Claude Code, and Antigravity CLI according to T3 Code's adapter.
-   - Others are told to call `delegate_wait` once no other work is left. It waits up to 50 s and returns as soon as a job ends.
+   - Coordinators that wake when a background command ends are told to run it in the background: Claude Code and Antigravity CLI.
+   - Others, Codex among them, are told to call `delegate_wait` once no other work is left. It waits up to 50 s and returns as soon as a job ends.
 2. **Every answer shows the session's unread ends.**
-   - Each server process is one coordinator's session, and its jobs carry the session's id.
+   - A session is the Codex thread that made the call, or the server process for coordinators that do not name one. Its jobs carry the session's id.
    - Every answer lists, in `ended_jobs`, the session's jobs that ended and whose report the coordinator has not read.
    - A report of an ended job counts as read when a tool or the wait command returns it.
 3. **Idempotent starts.**
@@ -55,6 +55,10 @@ A server added with `claude mcp add`, `codex mcp add` or `agy mcp add` does not 
    - Claude Code: plugin hooks, `alwaysLoad`, MCP timeout.
    - Codex: what its hooks allow, and a direct registration of the waiting tools if its Code Mode would wrap them.
    - Antigravity CLI: packaging, allow rules, results under about 8 KB; also as a child, with an event reader.
+7. **Antigravity CLI as a child runs on the Google account's own quotas,** those of a Google AI plan or of the free tier (the maintainer allowed the free tier on 2026-12-22), never on an API key, a Google Cloud project or AI credits.
+   - Every task starts with `useG1Credits` off. When the user's own setting is on, the candidate carries a warning (`plan_overage_on_in_agent`) and is not excluded: unlike Claude's extra usage, which belongs to the account, this setting can be turned off for one run.
+8. **Every report says what the task drew on and how much was left before and after it,** for a plan and for a free pool whose service reports a count.
+   - An unknown room is reported as unknown, and a reading older than the end of the task is marked as such.
 
 ## Consequences
 
