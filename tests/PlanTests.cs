@@ -169,6 +169,11 @@ namespace AIMeter
                 ProLoad.Replace("\"isWorkspaceUser\": false", "\"isWorkspaceUser\": true"),
                 "{ \"paidTier\": { \"id\": \"standard-tier\", \"usesGcpTos\": true, \"userDefinedCloudaicompanionProject\": true } }",
             };
+            // A unified sign-in is asked about its consumer track whatever the CLI is on: only the sign-in says which.
+            Func<string, bool> consumer = document => AntigravityProvider.NamesConsumer(Json.Parse(document));
+            Assert(consumer("{ \"unified\": true, \"auth_method\": \"consumer\" }"), "A unified consumer sign-in did not confirm the plan.");
+            Assert(!consumer("{ \"unified\": true, \"auth_method\": \"business\" }") && !consumer("{ \"unified\": true }"), "A unified sign-in that may be a business one confirmed the plan.");
+            Assert(consumer("{ \"token\": { \"access_token\": \"t\" } }"), "An earlier sign-in, asked about without a track, no longer confirms the plan.");
             foreach (var load in unconfirmed)
             {
                 var refused = Candidates.Select(snapshot(reading(load)), scan, asking, now);
