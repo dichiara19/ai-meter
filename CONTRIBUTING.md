@@ -59,7 +59,7 @@ Delegation does not loosen the rules above. AI Meter chooses where a task runs a
 - **What is stored.** Leases hold only pool, model, agent, times and outcome counters: never task text, code, logs or keys. Nothing from delegation goes into the usage history.
 - **Code.** The core stays C# 5 with no NuGet or Node. The plugins are separate, use what their coordinator's plugins use, and are not built into the app.
 - **Plugin defaults.** Tasks are read-only. A task that changes a repository runs in a new worktree and is never merged automatically.
-- **Plugin tests.** `node --test plugins/ai-meter/tests/delegate.test.mjs plugins/ai-meter/tests/plan.test.mjs` runs the plugin against a fake AI Meter and fake agents, on Windows and Linux in CI. The plugin uses only Node's standard library.
+- **Plugin tests.** `node --test plugins/ai-meter/tests/*.test.mjs` runs the plugin against a fake AI Meter and fake agents, on Windows and Linux in CI. The plugin uses only Node's standard library.
 
 The roadmap and its status are in [docs/plans](docs/plans/agent-orchestration.md).
 

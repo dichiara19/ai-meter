@@ -1,7 +1,7 @@
 {
   "name": "ai-meter",
   "version": "0.4.0",
-  "description": "Delegate self-contained coding tasks to agents on free models (Pi, OpenCode), chosen and paced with AI Meter.",
+  "description": "Delegate self-contained coding tasks to agents on local and free models, or on your other subscription plans when you allow it, chosen and paced with AI Meter.",
   "author": { "name": "Giuseppe Di Chiara", "url": "https://github.com/dichiara19" },
   "homepage": "https://github.com/dichiara19/ai-meter/tree/main/plugins/ai-meter",
   "repository": "https://github.com/dichiara19/ai-meter",

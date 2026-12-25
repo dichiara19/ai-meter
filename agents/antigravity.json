@@ -2,7 +2,7 @@
   "id": "antigravity",
   "name": "Antigravity CLI",
   "programs": { "windows": ["agy"], "wsl": ["agy"] },
-  "program_folders": { "windows": ["AppData/Local/Programs/Antigravity CLI"] },
+  "program_folders": { "windows": ["AppData/Local/agy/bin", "AppData/Local/Programs/Antigravity CLI"] },
   "folders": [".gemini/antigravity-cli"],
   "plan": {
     "service": "antigravity",

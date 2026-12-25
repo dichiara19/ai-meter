@@ -52,7 +52,7 @@ A server added with `claude mcp add`, `codex mcp add` or `agy mcp add` does not 
    - A local candidate is a model a local server on this PC offers, called by an agent through a loopback address. Paid models with similar names on other providers never count as local.
    - The coordinator can still pin any allowed target.
 6. **Each coordinator gets its own wiring, in its own part of the work.** Each part is checked against that CLI's sources and verified live:
-   - Claude Code: plugin hooks, `alwaysLoad`, MCP timeout.
+   - Claude Code: plugin hooks and the MCP timeout. The tools are not marked `alwaysLoad`: the wait goes through Bash, and the mark would cost tokens in every session.
    - Codex: what its hooks allow, and a direct registration of the waiting tools if its Code Mode would wrap them.
    - Antigravity CLI: packaging, allow rules, results under about 8 KB; also as a child, with an event reader.
 7. **Antigravity CLI as a child runs on the Google account's own quotas,** those of a Google AI plan or of the free tier (the maintainer allowed the free tier on 2026-12-22), never on an API key, a Google Cloud project or AI credits.

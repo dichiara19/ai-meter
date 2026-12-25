@@ -2,7 +2,7 @@
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "ai-meter",
   "version": "0.4.0",
-  "description": "Delegate self-contained coding tasks to agents on free models (Pi, OpenCode), chosen and paced with AI Meter.",
+  "description": "Delegate self-contained coding tasks to agents on local and free models, or on your other subscription plans when you allow it, chosen and paced with AI Meter.",
   "author": {
     "name": "Giuseppe Di Chiara",
     "url": "https://github.com/dichiara19"
@@ -23,8 +23,8 @@
       "hooks": "./hooks/codex.json",
       "interface": {
         "displayName": "AI Meter delegation",
-        "shortDescription": "Hand tasks to coding agents on free models",
-        "longDescription": "Runs a self-contained task with a coding agent already set up on this PC (Pi or OpenCode), on a free model that AI Meter finds has room. Read-only by default; tasks that change files run in a new Git worktree and are never merged. Needs AI Meter on Windows.",
+        "shortDescription": "Hand tasks to agents on local and free models",
+        "longDescription": "Runs a self-contained task with a coding agent already set up on this PC (Pi or OpenCode), on a local or free model that AI Meter finds has room, or, when you allow it, with Codex, Claude Code or Antigravity CLI on your subscription plan. Always shows how much room every plan has. Read-only by default; tasks that change files run in a new Git worktree and are never merged. Needs AI Meter on Windows.",
         "developerName": "Giuseppe Di Chiara",
         "category": "Coding",
         "defaultPrompt": "Delegate this to a free model with AI Meter: ",
