@@ -44,6 +44,8 @@ const KEEP_DAYS = 7;
 const ANSWER_LIMIT = 20000;
 export const DEFAULT_TIMEOUT_SECONDS = 1200;
 export const MAXIMUM_TIMEOUT_SECONDS = 7000;   // A lease lasts at most 7200 s, so one claim covers the whole task.
+/** The reasoning efforts a task can ask for, weakest first, as AI Meter names them; a candidate lists those it takes. */
+export const EFFORTS = ["minimal", "low", "medium", "high", "xhigh", "max"];
 export const MAXIMUM_ACTIVE_JOBS = 4;   // Leases pace the services; this bounds the workers and agents on this PC.
 const LINE_LIMIT_CHARACTERS = 4 * 1024 * 1024;
 const EVENTS_LIMIT_BYTES = 64 * 1024 * 1024;
@@ -141,6 +143,7 @@ export function start(options) {
   if (!options.workspace || !existsSync(options.workspace)) throw new Error("workspace must be an existing folder: " + options.workspace);
   const mode = options.mode || "read_only";
   if (mode !== "read_only" && mode !== "modify") throw new Error("mode must be read_only or modify.");
+  if (options.effort && !EFFORTS.includes(options.effort)) throw new Error("effort must be one of " + EFFORTS.join(", ") + ".");
   const key = options.client_request_id ?? null;
   if (key !== null && (typeof key !== "string" || !key.trim() || key.length > 256)) throw new Error("client_request_id must be a non-empty string of at most 256 characters.");
   const repository = repositoryOf(options.workspace);
@@ -154,7 +157,7 @@ export function start(options) {
     mode,
     timeout_seconds: timeout,
     wanted: {
-      ...pick(options, ["service", "model", "runtime", "where", "distro", "min_context", "cost_policy"]),
+      ...pick(options, ["service", "model", "effort", "runtime", "where", "distro", "min_context", "cost_policy"]),
       // true: only AI Meter's managed Pi (ADR 0004); false: only agents the user installed.
       ...(options.managed === undefined || options.managed === null || options.managed === "" ? {} : { managed: options.managed === true || options.managed === "true" }),
     },
@@ -402,10 +405,12 @@ async function choose(job, signal) {
     const matches = (c) =>
       (!wanted.model || c.model === wanted.model) && (!wanted.runtime || c.runtime.name === wanted.runtime) && (!wanted.where || c.runtime.where === wanted.where) &&
       (!wanted.distro || c.runtime.distro === wanted.distro) && (wanted.managed === undefined || Boolean(c.runtime.managed) === wanted.managed);
-    const candidates = [
+    const matching = [
       ...found.candidates.filter(matches),
       ...(job.allow_best_effort ? (found.best_effort || []).filter(matches).map((c) => ({ ...c, bestEffort: true })) : []),
     ];
+    // Agents replace an effort their model does not take without a word, so only candidates that list it are tried.
+    const candidates = wanted.effort ? matching.filter((c) => c.efforts?.includes(wanted.effort)) : matching;
     const refusedPools = new Set();
 
     for (const c of candidates) {
@@ -433,7 +438,7 @@ async function choose(job, signal) {
       const coordinator = onPlan && job.coordinator ? { coordinator: job.coordinator } : {};
       let plan;
       try {
-        plan = await meter.call("describe_dispatch", { ...which, mode: job.mode, workspace: folder, from: job.from, ...coordinator });
+        plan = await meter.call("describe_dispatch", { ...which, mode: job.mode, workspace: folder, from: job.from, ...pick(wanted, ["effort"]), ...coordinator });
       } catch (error) {
         if (!(error instanceof ToolError)) throw error;
         job.skipped.push({ ...which, reason: error.message });
@@ -507,7 +512,7 @@ async function choose(job, signal) {
       if (lease.plan) job.plan = lease.plan;   // The plan's windows when the lease was taken: where the task draws from.
       // A free pool's room before the task (before is null when its service reports no count); a local model draws on none.
       if (lease.headroom) job.room = { pool: lease.pool, before: roomOf(lease.headroom) };
-      job.candidate = { ...which, pool: c.pool, ...(c.bestEffort ? { best_effort: true } : {}), ...(c.billing ? { billing: c.billing } : {}) };
+      job.candidate = { ...which, ...pick(wanted, ["effort"]), pool: c.pool, ...(c.bestEffort ? { best_effort: true } : {}), ...(c.billing ? { billing: c.billing } : {}) };
       if (c.estimated) job.estimated = c.estimated;
       job.lease_id = lease.lease_id;
       const warnings = [...new Set([...(c.warnings || []), ...(plan.warnings || [])])];
@@ -517,7 +522,10 @@ async function choose(job, signal) {
     }
 
     job.status = "failed";
-    job.error = candidates.length ? "No candidate could be started; see skipped." : "No free candidate matches this task; see excluded.";
+    job.error = candidates.length ? "No candidate could be started; see skipped." : matching.length ? noEffort(wanted.effort, matching) : "No free candidate matches this task; see excluded.";
+    const offered = job.allow_plan ? [] : (found.plans || []).filter((p) => p.status === "needs_agreement").map((p) => p.service);
+    if (offered.length) job.error += " With the user's agreement (allow_plan) it could run on a subscription plan with room: " + offered.join(", ") + "; see plans.";
+    if (found.plans) job.plans = found.plans;
     if (!job.allow_best_effort && found.best_effort_available) job.best_effort_available = found.best_effort_available;
     job.excluded = found.excluded;
     job.runtimes = found.runtimes;
@@ -878,6 +886,14 @@ function prune() {
       // Removed meanwhile.
     }
   }
+}
+
+/** Why no candidate was tried although some match: none of them takes the effort asked for. */
+function noEffort(effort, matching) {
+  const offered = EFFORTS.filter((level) => matching.some((c) => c.efforts?.includes(level)));
+  return offered.length
+    ? `No candidate that matches this task takes effort ${effort}; those that do take a choice offer ${offered.join(", ")}. See efforts in delegate_candidates.`
+    : `No candidate that matches this task takes a choice of effort. Leave effort out to use the agent's own default.`;
 }
 
 function pick(source, keys) {

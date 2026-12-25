@@ -46,6 +46,7 @@ export function full(job, jobsFolder) {
   if (job.snapshot?.left_behind) report.snapshot_left_behind = job.snapshot.path;
   if (job.skipped?.length) report.skipped = job.skipped;
   if (job.excluded) report.excluded = shortenExcluded(job.excluded);
+  if (job.plans) report.plans = job.plans;
   if (job.runtimes) report.runtimes = job.runtimes;
   // A job saves runtimes only when no candidate could run: then the user may have a step to take. So may a job that
   // ran and whose key Cloudflare refused.
@@ -93,7 +94,8 @@ const readEarly = (job) => (job.room_read_early ? " AI Meter's latest reading is
  * its context window and reply size, so the coordinator can pin a model by hand, and AI Meter's reason for its place
  * in the order (why). runtimes keeps runtimes.unsupported (from AI Meter's agent table), with a sentence to show for
  * each agent that cannot be used. A warning that every candidate of a pool carries is given once, on that pool in
- * pools, instead of on each candidate.
+ * pools, instead of on each candidate. plans says how every subscription plan stands, asked for or not, so that the
+ * coordinator can always tell the user what room there is.
  */
 export function candidates(found) {
   const all = [...found.candidates, ...(found.best_effort || [])];
@@ -114,6 +116,7 @@ export function candidates(found) {
       pool: c.pool,
       context_tokens: c.limits?.per_request?.context_tokens?.value ?? c.estimated?.context_tokens ?? null,
       max_output_tokens: c.limits?.per_request?.max_output_tokens?.value ?? c.estimated?.max_output_tokens ?? null,
+      ...(c.efforts ? { efforts: c.efforts } : {}),
       ...(c.rank?.why ? { why: c.rank.why } : {}),
       ...(c.billing ? { billing: c.billing } : {}),
       ...(c.local ? { local: { server: c.local.server, unverified: c.local.unverified } } : {}),
@@ -128,6 +131,7 @@ export function candidates(found) {
     ...(found.best_effort ? { best_effort: found.best_effort.map(brief) } : {}),
     ...(found.best_effort_available ? { best_effort_available: found.best_effort_available } : {}),
     pools,
+    ...(found.plans ? { plans: found.plans } : {}),
     excluded: shortenExcluded(found.excluded),
     runtimes: found.runtimes,
     ...(step ? { next_step: step } : {}),
@@ -238,7 +242,7 @@ function shortWorktree(worktree) {
 function fitReport(report, limitBytes) {
   const out = { ...report };
   const fits = () => jsonBytes(out) <= limitBytes;
-  for (const key of ["notes", "excluded", "runtimes", "estimated", "budget", "secret_files_left_out"]) {
+  for (const key of ["notes", "excluded", "runtimes", "estimated", "budget", "secret_files_left_out", "plans"]) {
     if (fits()) return out;
     if (out[key] !== undefined) {
       delete out[key];
@@ -321,6 +325,11 @@ export function fitLimit(result, limitBytes = 8000) {
   }
   if (!fits() && Array.isArray(out.excluded)) {
     out.excluded = out.excluded.map(({ models, ...rest }) => rest);
+    out.result_truncated = true;
+  }
+  if (!fits() && Array.isArray(out.plans)) {
+    // The room, the reset and the status are what the user must always be able to hear; the rest can go.
+    out.plans = out.plans.map(({ models, places, ...rest }) => rest);
     out.result_truncated = true;
   }
   if (fits()) return out;

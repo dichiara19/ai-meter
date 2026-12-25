@@ -177,6 +177,7 @@ namespace AIMeter
                     plan.Models.Add(new AgentPlanModel
                     {
                         Id = id, Context = (long)(Json.Num(spec, "context_tokens") ?? 0), MaxOutput = (long)(Json.Num(spec, "max_output_tokens") ?? 0),
+                        Efforts = Dispatch.Efforts.Where(ServiceDefinition.Strings(spec, "efforts").Contains).ToArray(),
                     });
                 }
             // Without a way to check the sign-in, a plan agent could start on an API key: such a plan is ignored.
@@ -190,6 +191,8 @@ namespace AIMeter
     {
         public string Id;
         public long Context, MaxOutput;
+        /// <summary>The reasoning efforts this model id takes, when not all of the agent's: one, for an id that names its effort. Empty when not stated.</summary>
+        public string[] Efforts = new string[0];
     }
 
     /// <summary>
@@ -206,7 +209,7 @@ namespace AIMeter
     /// How a plugin starts an agent: per verified place, the version range and (optionally) its own arguments and
     /// environment; otherwise the shared ones. Arguments are kept per mode (read_only, modify). Values may hold the
     /// placeholders {provider}, {model}, {workspace} and, for a managed copy, {config} (its own configuration folder);
-    /// an environment value written as a JSON object is serialised after the placeholders are filled, so a model id
+    /// {effort} has a value only in the arguments of "effort" (DispatchEffort). An environment value written as a JSON object is serialised after the placeholders are filled, so a model id
     /// cannot change its structure.
     /// </summary>
     internal sealed class AgentDispatch
@@ -214,6 +217,8 @@ namespace AIMeter
         public readonly Dictionary<string, DispatchPlace> Places = new Dictionary<string, DispatchPlace>();
         public Dictionary<string, List<string>> Arguments = new Dictionary<string, List<string>>();
         public Dictionary<string, object> Environment = new Dictionary<string, object>();
+        /// <summary>How a task asks the agent for a reasoning effort; null when the agent has no such option or it was not verified.</summary>
+        public DispatchEffort Effort;
         public readonly Dictionary<string, string> Output = new Dictionary<string, string>();
         public readonly List<string> Notes = new List<string>();
         /// <summary>
@@ -232,6 +237,7 @@ namespace AIMeter
                 Environment = Json.Obj(d, "environment") ?? new Dictionary<string, object>(),
                 CleanEnvironment = Json.Str(d, "environment_policy") == "clean",
                 EnvironmentPolicy = Json.Str(d, "environment_policy"),
+                Effort = DispatchEffort.FromJson(Json.Obj(d, "effort")),
             };
             var places = Json.Obj(d, "places");
             foreach (var where in new[] { "windows", "wsl", ManagedPi.Place, ManagedPi.PlaceInWsl })
@@ -273,6 +279,27 @@ namespace AIMeter
         private static Dictionary<string, List<string>> ArgumentsFrom(Dictionary<string, object> d)
         {
             return d == null ? null : d.ToDictionary(kv => kv.Key, kv => ServiceDefinition.Strings(d, kv.Key).ToList());
+        }
+    }
+
+    /// <summary>
+    /// How an agent is asked for a reasoning effort ("effort"): the arguments added after its own, with {effort}, and the
+    /// levels they take, of those Dispatch.Efforts names. A model may take fewer (Dispatch.EffortsOf).
+    /// </summary>
+    internal sealed class DispatchEffort
+    {
+        public List<string> Arguments;
+        public string[] Levels;
+
+        /// <summary>Null without a known level, or when no argument would carry it: the choice would be lost without a word.</summary>
+        public static DispatchEffort FromJson(Dictionary<string, object> d)
+        {
+            var effort = new DispatchEffort
+            {
+                Arguments = ServiceDefinition.Strings(d, "arguments").ToList(),
+                Levels = Dispatch.Efforts.Where(ServiceDefinition.Strings(d, "levels").Contains).ToArray(),
+            };
+            return effort.Levels.Length == 0 || !effort.Arguments.Any(a => a.Contains("{effort}")) ? null : effort;
         }
     }
 

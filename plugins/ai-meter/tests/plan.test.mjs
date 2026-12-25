@@ -269,6 +269,27 @@ test("Claude Code that turns to extra usage is stopped, and the task fails with 
   assert.equal(calls().find((c) => c.tool === "release_capacity").arguments.outcome, "failed");
 });
 
+test("every plan's room is shown without asking for plans, and a job that found nothing says which plan could take it", async () => {
+  const windows = [{ window: "5h", remaining_percent: 62, reserve_percent: 40, resets_at: "2026-11-02T15:00:00+01:00" }];
+  const plans = [
+    { service: "openai", runtime: "codex", places: [{ name: "codex", where: "wsl" }], status: "needs_agreement", models: ["gpt-a"], read_at: "2026-11-02T14:00:00+01:00", windows },
+    { service: "claude", runtime: "claude", places: [], status: "unavailable", reason: "same_plan_as_coordinator", models: [], read_at: null, windows: [] },
+  ];
+  assert.deepEqual(report.candidates({ candidates: [], excluded: [], runtimes: {}, plans }).plans, plans);
+  assert.equal("plans" in report.candidates({ candidates: [], excluded: [], runtimes: {} }), false, "an older AI Meter reports none");
+
+  const { workspace, calls } = setUp({ plans });
+  const job = await jobs.wait(jobs.start({ task: "x", workspace, client: "claude-code" }).id, 20);
+  assert.equal(job.status, "failed");
+  assert.match(job.error, /user's agreement \(allow_plan\) .* room: openai; see plans/);
+  assert.deepEqual(report.full(job, jobs.root()).plans, plans);
+  assert.equal(calls().some((c) => c.tool === "claim_capacity"), false, "showing a plan never uses it");
+
+  // Agreed to already: there is nothing left to propose.
+  const agreed = await jobs.wait(jobs.start({ task: "x", workspace, client: "claude-code", allow_plan: true }).id, 20);
+  assert.doesNotMatch(agreed.error, /agreement/);
+});
+
 test("without allow_plan the plugin does not ask for plans", async () => {
   const { workspace, calls } = setUp({ candidates: [] });
   await jobs.wait(jobs.start({ task: "x", workspace, client: "claude-code" }).id, 20);

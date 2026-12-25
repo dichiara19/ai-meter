@@ -26,6 +26,8 @@ namespace AIMeter
             test("A dispatch refuses a model, workspace or distribution that could become an option or break a line, for every agent", UnsafeValues);
             test("Antigravity CLI on a Google AI plan draws only on its model's quota group, after local and free models", AntigravityPlan);
             test("A plan agent's own overage setting is read from its home, and anything unreadable says nothing", OverageSetting);
+            test("list_candidates always says how every plan stands, and seeing one never makes it a candidate", PlanStates);
+            test("A plan's state gives the reason that keeps every model from it, and until when", PlanStateReasons);
             test("get_limits names each plan window as a lease does, with the models it covers", WindowNames);
         }
 
@@ -457,6 +459,72 @@ namespace AIMeter
                 Assert(((IList)content["pools"]).OfType<Dictionary<string, object>>().Any(p => Json.Str(p, "pool") == "claude:plan" && Json.Num(p, "max_new_jobs_now") == 1),
                     "The plan's pool is missing from pools.");
             });
+        }
+
+        private static List<Dictionary<string, object>> Plans(Dictionary<string, object> content) { return ((IList)content["plans"]).OfType<Dictionary<string, object>>().ToList(); }
+
+        private static void PlanStates()
+        {
+            NetworkBackoff.Clear();
+            var now = DateTime.Now;
+            var snap = Fixture(now);
+            var scan = Scan();
+            var server = new McpServer(() => snap, () => false, null, null, () => scan);
+            WithPlansAllowed(() =>
+            {
+                var content = Call(server, "list_candidates", "{\"tools\":true,\"coordinator\":\"openai\"}");
+                Assert(((IList)content["candidates"]).OfType<Dictionary<string, object>>().All(c => Json.Str(c, "billing") == "free"), "A plan became a candidate without include_plan.");
+                var plans = Plans(content).ToDictionary(p => Json.Str(p, "service"));
+                Assert(plans.Keys.OrderBy(k => k).SequenceEqual(new[] { "claude", "openai" }), "Plans neither read nor set up must not be listed: " + string.Join(", ", plans.Keys));
+                var claude = plans["claude"];
+                var windows = ((IList)claude["windows"]).OfType<Dictionary<string, object>>().ToList();
+                Assert(Json.Str(claude, "status") == "needs_agreement" && !claude.ContainsKey("reason") && Json.Str(claude, "runtime") == "claude" && ((IList)claude["places"]).Count == 1 &&
+                    ((IList)claude["models"]).Cast<string>().First() == "sonnet" && Json.Str(claude, "read_at") != null, "A plan that only needs the user's agreement is reported wrongly: " + Json.Serialize(claude));
+                Assert(windows.Count == 2 && Json.Str(windows[0], "window") == "5h" && Json.Num(windows[0], "remaining_percent") == 80 && Json.Num(windows[0], "reserve_percent") == 40 && Json.Str(windows[0], "resets_at") != null,
+                    "The plan's windows are missing without include_plan.");
+                Assert(Json.Str(plans["openai"], "status") == "unavailable" && Json.Str(plans["openai"], "reason") == "same_plan_as_coordinator" && ((IList)plans["openai"]["windows"]).Count == 2,
+                    "The coordinator's own plan must show its room, though no task may use it.");
+                Assert(Json.Str(Plans(Call(server, "list_candidates", "{\"include_plan\":true,\"coordinator\":\"openai\"}")).First(p => Json.Str(p, "service") == "claude"), "status") == "ready", "A requested plan with room is not ready.");
+                Assert(Plans(Call(server, "list_candidates", "{\"service\":\"claude\"}")).Count == 1, "service did not narrow the plans.");
+            });
+            var notAllowed = Plans(Call(server, "list_candidates", "{\"coordinator\":\"openai\"}")).ToDictionary(p => Json.Str(p, "service"));
+            var off = notAllowed["claude"];
+            Assert(Json.Str(off, "reason") == "plan_off_in_settings" && ((IList)off["windows"]).Count == 2, "A plan the user has not allowed must show its room and say so.");
+            Assert(Json.Str(notAllowed["openai"], "reason") == "same_plan_as_coordinator", "The user was sent to Settings for the coordinator's own plan, which no setting makes worth a task.");
+        }
+
+        private static void PlanStateReasons()
+        {
+            NetworkBackoff.Clear();
+            var now = DateTime.Now;
+            Func<Snapshot, RuntimeScan, Requirements, string, PlanState> state = (snap, scan, req, service) => Candidates.PlanStates(snap, scan, req, now, null).FirstOrDefault(p => p.Service == service);
+            var asking = Asking("openai", "claude", "openai");
+            asking.Plan = false;
+
+            var low = PlanUsage("plan", 70, 30, now);
+            var reserve = state(Fixture(now, low), Scan(), asking, "claude");
+            Assert(reserve.Reason == "plan_reserve" && reserve.Until == low.Windows[0].ResetsAt, "A plan at its reserve does not say until when.");
+            // Opus alone is used up: the other models can still take a task, and the window is shown.
+            var opus = PlanUsage("plan", 20, 30, now);
+            opus.Windows.Add(new UsageWindow { Label = "Week", Suffix = "Opus", Short = "m", Used = 100, ResetsAt = now.AddDays(2), StartedAt = now.AddDays(-5) });
+            var partly = state(Fixture(now, opus), Scan(), asking, "claude");
+            Assert(partly.Reason == null && partly.Windows.Count == 3 && partly.Windows.Any(w => w.Name == "7d Opus" && w.RemainingPercent == 0), "One model's used-up window closed the whole plan, or is not shown.");
+            var soon = state(Fixture(now, PlanUsage("plan", 20, 30, now, TimeSpan.FromMinutes(30))), Scan(), asking, "claude");
+            Assert(soon.Expiring && !partly.Expiring, "Room about to be lost is not marked.");
+
+            var old = PlanUsage("plan", 20, 30, now);
+            old.At = now.AddHours(-2);
+            var stale = state(Fixture(now, old), Scan(), asking, "claude");
+            Assert(stale.Reason == "plan_usage_unknown" && stale.Windows.Count == 2 && stale.ReadAt == old.At, "An old reading must be shown with its time, and never count as room.");
+            var unread = Fixture(now);
+            unread.Providers.RemoveAll(p => p.Id == "claude");
+            Assert(state(unread, Scan(), asking, "claude").Reason == "plan_usage_unknown" && state(unread, Scan(), asking, "claude").Windows.Count == 0, "A plan without a reading has made-up room.");
+
+            var none = new RuntimeScan();
+            Assert(state(Fixture(now), none, asking, "claude").Reason == "no_runtime" && state(unread, none, asking, "claude") == null, "A read plan without its agent must say no_runtime, and an unknown one stay out.");
+            none.Unsupported.Add(new UnsupportedRuntime { Runtime = "claude", Name = "Claude Code", Where = "windows", Reason = "place_not_verified" });
+            Assert(state(Fixture(now), none, asking, "claude").Reason == "place_not_verified", "The reason the agent cannot be used is lost.");
+            Assert(state(Fixture(now), Scan(), new Requirements { PlansAllowed = new[] { "claude" } }, "claude").Reason == "coordinator_unknown", "Without a coordinator its own plan cannot be told apart.");
         }
 
         private static void PlanDispatch()

@@ -71,6 +71,7 @@ namespace AIMeter
             WindowsInstallTests.Register(Test);
             AgentTests.Register(Test);
             PlanTests.Register(Test);
+            EffortTests.Register(Test);
             UpdateTests.Register(Test);
             ValueTests.Register(Test);
             LocalMemoryTests.Register(Test);

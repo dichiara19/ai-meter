@@ -24,6 +24,8 @@ namespace AIMeter
         public string Name;
         /// <summary>The address the agent sends the model's requests to, where its list names one (Pi's models.json); null otherwise.</summary>
         public string BaseUrl;
+        /// <summary>The reasoning efforts the list says the model takes, weakest first; empty for none, null when it does not say.</summary>
+        public string[] Efforts;
 
         public bool Priced { get { return (InputPrice ?? 0) > 0 || (OutputPrice ?? 0) > 0; } }
     }
@@ -65,8 +67,8 @@ namespace AIMeter
     ///   with id, name, contextWindow, maxTokens, reasoning, cost and perhaps a baseUrl of their own. It states no tool
     ///   support, so Tools stays null;
     /// - "codex": the list Codex caches of the models its ChatGPT sign-in offers (models with slug, display_name,
-    ///   visibility, priority and context_window), all under the provider "openai". Only models it lists for people to
-    ///   pick (visibility "list") are kept; nothing else in the file is used.
+    ///   visibility, priority, context_window and supported_reasoning_levels), all under the provider "openai". Only
+    ///   models it lists for people to pick (visibility "list") are kept; nothing else in the file is used.
     /// </summary>
     internal static class AgentModels
     {
@@ -166,6 +168,7 @@ namespace AIMeter
                     {
                         Id = slug, Name = Json.Str(e, "display_name"), Tools = true, Order = (int)(Json.Num(e, "priority") ?? int.MaxValue),
                         Context = (long)(Json.Num(e, "context_window") ?? 0),
+                        Efforts = RuntimeKind.Objects(e, "supported_reasoning_levels").Select(l => Json.Str(l, "effort")).Where(Dispatch.Efforts.Contains).ToArray(),
                     });
                 }
             }
@@ -228,8 +231,21 @@ namespace AIMeter
                 Tools = type == null ? (bool?)null : type == "chat",
                 Reasoning = e.ContainsKey("reasoning") ? Json.Bool(e, "reasoning") : (bool?)null,
                 Context = (long)(Json.Num(e, "contextWindow") ?? 0), MaxOutput = (long)(Json.Num(e, "maxTokens") ?? 0),
-                InputPrice = Json.Num(cost, "input"), OutputPrice = Json.Num(cost, "output"),
+                InputPrice = Json.Num(cost, "input"), OutputPrice = Json.Num(cost, "output"), Efforts = PiEfforts(e),
             };
+        }
+
+        /// <summary>
+        /// The efforts Pi applies to a model, by its own rule (getSupportedThinkingLevels, the same in 1.5.2 and 1.12.0): a
+        /// model that reasons takes every level but xhigh and max, which need an entry in its thinkingLevelMap; a null
+        /// entry takes a level out. Pi replaces any other level without a word, so it must not be offered.
+        /// </summary>
+        private static string[] PiEfforts(Dictionary<string, object> e)
+        {
+            if (!e.ContainsKey("reasoning")) return null;
+            if (!Json.Bool(e, "reasoning")) return new string[0];
+            var map = Json.Obj(e, "thinkingLevelMap") ?? new Dictionary<string, object>();
+            return Dispatch.Efforts.Where(level => map.ContainsKey(level) ? map[level] != null : level != "xhigh" && level != "max").ToArray();
         }
 
         private static AgentModel FromModelsDev(string id, Dictionary<string, object> e)

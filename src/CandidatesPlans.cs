@@ -14,6 +14,9 @@ namespace AIMeter
     ///
     /// Free candidates come first and plans are the fallback; among plans, one whose room is about to be lost (a 5-hour
     /// window resetting within the hour, or a weekly one within a day) comes first (PlanTier).
+    ///
+    /// Whatever the request asks for, PlanStates says how much room every plan has and what keeps a task from it, so a
+    /// coordinator can tell the user. Seeing a plan never makes it a candidate.
     /// </summary>
     internal static partial class Candidates
     {
@@ -83,10 +86,9 @@ namespace AIMeter
             {
                 string service = kind.Plan.Service;
                 if (req.Service != null && !string.Equals(service, req.Service, StringComparison.OrdinalIgnoreCase)) continue;
-                var access = runtimes.Access.Where(a => a.Plan && a.Runtime == kind.Id).OrderBy(a => a.Where, StringComparer.Ordinal)
-                    .ThenBy(a => a.Distro, StringComparer.Ordinal).ToList();
+                var access = PlanPlaces(runtimes, kind);
                 if (access.Count == 0) continue;
-                var models = access.Select(a => PlanModels(kind, a)).FirstOrDefault(l => l.Count > 0) ?? new List<FreeModel>();
+                var models = PlanModels(kind, access);
                 if (models.Count == 0)
                 {
                     result.Exclude(service, kind.Id, "plan_models_unknown", null);
@@ -122,13 +124,82 @@ namespace AIMeter
             }
         }
 
+        /// <summary>
+        /// How every plan stands now, asked for or not (list_candidates' plans): its windows with the user's reserve, the
+        /// models its agent offers, and what keeps a task from it, or null when nothing does but the user's agreement. A
+        /// plan is listed when AI Meter reads its service or found its agent. Its windows are given even when a task may
+        /// not use it, the coordinator's own plan included, since how full that is may be the reason to delegate.
+        /// </summary>
+        internal static List<PlanState> PlanStates(Snapshot snap, RuntimeScan runtimes, Requirements req, DateTime now, LeaseBook leases)
+        {
+            var states = new List<PlanState>();
+            foreach (var kind in Kinds.Where(k => k.Plan != null))
+            {
+                string service = kind.Plan.Service;
+                if (req.Service != null && !string.Equals(service, req.Service, StringComparison.OrdinalIgnoreCase)) continue;
+                var provider = snap.Providers.FirstOrDefault(p => p.Id == service);
+                var access = PlanPlaces(runtimes, kind);
+                var unusable = runtimes.Unsupported.FirstOrDefault(u => u.Runtime == kind.Id);
+                if (provider == null && access.Count == 0 && unusable == null) continue;
+
+                var state = new PlanState { Service = service, Runtime = kind.Id };
+                state.Places.AddRange(access);
+                state.Models.AddRange(PlanModels(kind, access).Select(m => m.Id));
+                if (provider != null && provider.Usage != null)
+                {
+                    state.ReadAt = provider.Usage.At;
+                    state.Windows.AddRange(PlanWindows(provider.Usage, service, null, req.Reserves));
+                }
+                // The coordinator's own plan first: nothing the user could change makes it worth a task.
+                if (IsCoordinators(service, req)) state.Reason = "same_plan_as_coordinator";
+                else if (access.Count == 0) state.Reason = unusable == null ? "no_runtime" : unusable.Reason;
+                else if (state.Models.Count == 0) state.Reason = "plan_models_unknown";
+                else state.Reason = PlanRefusal(service, req);
+                if (state.Reason == null)
+                {
+                    var rooms = new List<PoolRoom>();
+                    foreach (var model in state.Models)
+                    {
+                        PlanRoom plan;
+                        rooms.Add(PlanRoomOf(provider, service, model, req.Reserves, now, leases, out plan));
+                        state.Expiring |= plan.Expiring;
+                    }
+                    // One model with room is enough; without any, the plan opens again with the first that does.
+                    var blocked = rooms.Any(r => r.Blocking == null) ? null : rooms.OrderBy(r => r.Until ?? DateTime.MaxValue).First();
+                    if (blocked != null) { state.Reason = blocked.Blocking; state.Until = blocked.Until; }
+                }
+                states.Add(state);
+            }
+            return states;
+        }
+
+        /// <summary>The places a plan's agent can run in, in a fixed order.</summary>
+        private static List<RuntimeAccess> PlanPlaces(RuntimeScan runtimes, RuntimeKind kind)
+        {
+            return runtimes.Access.Where(a => a.Plan && a.Runtime == kind.Id).OrderBy(a => a.Where, StringComparer.Ordinal).ThenBy(a => a.Distro, StringComparer.Ordinal).ToList();
+        }
+
+        /// <summary>The plan's models from the first place whose agent has a list; empty when none has.</summary>
+        private static List<FreeModel> PlanModels(RuntimeKind kind, List<RuntimeAccess> places)
+        {
+            return places.Select(a => PlanModels(kind, a)).FirstOrDefault(l => l.Count > 0) ?? new List<FreeModel>();
+        }
+
         /// <summary>Why a request may not use a plan at all, before its windows are looked at; null when it may.</summary>
         internal static string PlanGate(string service, Requirements req)
         {
-            if (!req.Plan) return "plan_not_requested";
+            return req.Plan ? PlanRefusal(service, req) : "plan_not_requested";
+        }
+
+        /// <summary>Whether the coordinator runs on this service, so that a task on its plan would save nothing.</summary>
+        private static bool IsCoordinators(string service, Requirements req) { return string.Equals(req.Coordinator, service, StringComparison.OrdinalIgnoreCase); }
+
+        /// <summary>What keeps a plan from any task, whether or not this request asks for plans; null when nothing does.</summary>
+        private static string PlanRefusal(string service, Requirements req)
+        {
             if (req.PlansAllowed == null || !req.PlansAllowed.Contains(service)) return "plan_off_in_settings";
             if (string.IsNullOrEmpty(req.Coordinator)) return "coordinator_unknown";
-            if (string.Equals(req.Coordinator, service, StringComparison.OrdinalIgnoreCase)) return "same_plan_as_coordinator";
+            if (IsCoordinators(service, req)) return "same_plan_as_coordinator";
             return null;
         }
 
@@ -159,15 +230,7 @@ namespace AIMeter
             if (u.CreditsAvailable) return Block(room, "plan_credits_on");
             plan.ReadAt = u.At;
 
-            foreach (var w in u.Windows.Where(x => x.HasPercent && x.Spent == null && !x.Hidden))
-            {
-                if (u.QuotaGroups ? !InGroup(w.Suffix, model) : !PlanWide(w) && !(w.Short == "m" && ForModel(w.Suffix, model))) continue;
-                string kind = WindowOf(w) ?? UsageWindow.ShortWeek;
-                plan.Windows.Add(new PlanWindow
-                {
-                    Window = kind, Model = ModelsOf(u, w), RemainingPercent = w.Remaining, ReservePercent = ReserveOf(reserves, service, kind), ResetsAt = w.ResetsAt,
-                });
-            }
+            plan.Windows.AddRange(PlanWindows(u, service, model, reserves));
             // A plan-wide window must be known; with quota groups, a window of the model's own group.
             if (u.QuotaGroups ? plan.Windows.Count == 0 : !plan.Windows.Any(w => w.Model == null)) return Block(room, "plan_usage_unknown");
 
@@ -186,6 +249,21 @@ namespace AIMeter
                 w.ResetsAt.Value - now <= (w.Window == UsageWindow.ShortFiveHours ? ExpiringFiveHours : ExpiringWeek));
             if (leases != null) ApplyLeases(room, leases, PlanPool(service), now);
             return room;
+        }
+
+        /// <summary>The windows a task on a model draws on, or, without a model, every window of the plan, each with the user's reserve.</summary>
+        private static IEnumerable<PlanWindow> PlanWindows(Usage u, string service, string model, IDictionary<string, int> reserves)
+        {
+            foreach (var w in u.Windows.Where(x => x.HasPercent && x.Spent == null && !x.Hidden))
+            {
+                bool drawnOn = u.QuotaGroups ? model == null || InGroup(w.Suffix, model) : PlanWide(w) || (w.Short == "m" && (model == null || ForModel(w.Suffix, model)));
+                if (!drawnOn) continue;
+                string kind = WindowOf(w) ?? UsageWindow.ShortWeek;
+                yield return new PlanWindow
+                {
+                    Window = kind, Model = ModelsOf(u, w), RemainingPercent = w.Remaining, ReservePercent = ReserveOf(reserves, service, kind), ResetsAt = w.ResetsAt,
+                };
+            }
         }
 
         /// <summary>Whether a window is one of the account's main ones, "5h" or "7d", rather than one kept for some models.</summary>
@@ -260,6 +338,23 @@ namespace AIMeter
         public bool Expiring;
         /// <summary>The model's place in the plan's own list, most suitable first.</summary>
         public int ModelOrder;
+    }
+
+    /// <summary>How a whole plan stands now, whatever a request asked for (Candidates.PlanStates).</summary>
+    internal sealed class PlanState
+    {
+        public string Service, Runtime;
+        /// <summary>Where its agent can run; empty when it cannot run anywhere here.</summary>
+        public readonly List<RuntimeAccess> Places = new List<RuntimeAccess>();
+        public readonly List<string> Models = new List<string>();
+        /// <summary>Every window of the plan, those of some models only included; empty when AI Meter has no reading.</summary>
+        public readonly List<PlanWindow> Windows = new List<PlanWindow>();
+        public DateTime? ReadAt;
+        /// <summary>What keeps a task from the plan, and until when if known; null when only the user's agreement is needed.</summary>
+        public string Reason;
+        public DateTime? Until;
+        /// <summary>A model's room is about to be lost at a reset (PlanRoom.Expiring).</summary>
+        public bool Expiring;
     }
 
     /// <summary>One window of a plan: "5h" or "7d", for every model (Model null) or for the models it names.</summary>

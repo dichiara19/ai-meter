@@ -131,6 +131,39 @@ test("pins narrow the candidates, and no match fails the job with AI Meter's exc
   assert.equal(calls().filter((c) => c.tool === "claim_capacity").length, 1);
 });
 
+test("an effort picks the first candidate that takes it, goes to describe_dispatch and shows in the report", async () => {
+  const thinks = { ...openCode, efforts: ["low", "high"] };
+  const { workspace, calls } = setUp({ candidates: [pi, thinks] });
+  const job = await jobs.wait(jobs.start({ task: "x", workspace, effort: "high" }).id, 20);
+  assert.equal(job.status, "completed", JSON.stringify({ error: job.error, skipped: job.skipped }));
+  assert.equal(job.candidate.runtime, "opencode", "a candidate that lists no effort would ignore it");
+  assert.equal(job.candidate.effort, "high");
+  assert.deepEqual(calls().filter((c) => c.tool === "describe_dispatch").map((c) => c.arguments.effort), ["high"]);
+
+  const plain = await jobs.wait(jobs.start({ task: "x", workspace }).id, 20);
+  assert.equal(plain.candidate.runtime, "pi");
+  assert.equal("effort" in plain.candidate, false);
+  assert.equal("effort" in calls().filter((c) => c.tool === "describe_dispatch").at(-1).arguments, false);
+});
+
+test("an effort nobody takes fails the job with those on offer, before anything is claimed", async () => {
+  const { workspace, calls } = setUp({ candidates: [pi, { ...openCode, efforts: ["high", "low"] }] });
+  const none = await jobs.wait(jobs.start({ task: "x", workspace, effort: "max" }).id, 20);
+  assert.equal(none.status, "failed");
+  assert.match(none.error, /takes effort max; .* offer low, high\./);
+  const fixed = await jobs.wait(jobs.start({ task: "x", workspace, runtime: "pi", effort: "low" }).id, 20);
+  assert.match(fixed.error, /takes a choice of effort\. Leave effort out/);
+  assert.equal(calls().filter((c) => c.tool === "claim_capacity").length, 0);
+  assert.throws(() => jobs.start({ task: "x", workspace, effort: "ultra" }), /effort must be one of minimal, low/);
+});
+
+test("a retry with another effort is another task", () => {
+  const { workspace } = setUp({ candidates: [{ ...pi, efforts: ["low", "high"] }] });
+  const first = jobs.start({ task: "x", workspace, effort: "low", client_request_id: "effort-1" });
+  assert.equal(jobs.start({ task: "x", workspace, effort: "low", client_request_id: "effort-1" }).id, first.id);
+  assert.throws(() => jobs.start({ task: "x", workspace, effort: "high", client_request_id: "effort-1" }), /used for a different task/);
+});
+
 test("a WSL candidate's distribution goes back to describe_dispatch, and its warnings reach the report", async () => {
   const inUbuntu = { ...pi, runtime: { name: "pi", where: "wsl", distro: "Ubuntu-24.04" }, warnings: ["openrouter_byok_fallback"] };
   const { workspace, calls } = setUp({ candidates: [inUbuntu], warnings: ["openrouter_byok_fallback"] });
@@ -1381,6 +1414,15 @@ test("fitLimit leaves small results alone and compacts large reports, delegate_w
   assert.ok(Buffer.byteLength(JSON.stringify(fittedCandidates), "utf8") <= 4000);
   assert.equal(fittedCandidates.result_truncated, true);
   assert.ok(fittedCandidates.candidates.length >= 1);
+
+  // Every plan's room is given even when the rest barely fits.
+  const plans = ["claude", "openai", "antigravity"].map((service) => ({
+    service, status: "needs_agreement", models: Array.from({ length: 40 }, (_, i) => service + "-model-" + i), places: [{ name: service, where: "wsl" }],
+    windows: [{ window: "5h", remaining_percent: 60, reserve_percent: 40, resets_at: "2026-11-02T15:00:00+01:00" }],
+  }));
+  const fittedPlans = report.fitLimit({ ...manyCandidates, plans }, 2500);
+  assert.ok(Buffer.byteLength(JSON.stringify(fittedPlans), "utf8") <= 2500);
+  assert.deepEqual(fittedPlans.plans.map((p) => [p.service, p.status, p.windows[0].remaining_percent]), [["claude", "needs_agreement", 60], ["openai", "needs_agreement", 60], ["antigravity", "needs_agreement", 60]]);
 
   const waited = {
     ended: [

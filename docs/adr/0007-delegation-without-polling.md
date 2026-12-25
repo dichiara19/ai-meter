@@ -59,6 +59,8 @@ A server added with `claude mcp add`, `codex mcp add` or `agy mcp add` does not 
    - Every task starts with `useG1Credits` off. When the user's own setting is on, the candidate carries a warning (`plan_overage_on_in_agent`) and is not excluded: unlike Claude's extra usage, which belongs to the account, this setting can be turned off for one run.
 8. **Every report says what the task drew on and how much was left before and after it,** for a plan and for a free pool whose service reports a count.
    - An unknown room is reported as unknown, and a reading older than the end of the task is marked as such.
+9. **The room of every plan is always shown.** `list_candidates` and `delegate_candidates` give each subscription plan's windows, reserve and resets in `plans`, whether or not the request accepts plans, with what keeps a task from it. Seeing a plan never makes it a candidate: using it still takes the user's agreement.
+10. **A task can ask for a reasoning effort.** Each candidate lists the `efforts` its agent and model take, from the agent's definition and its own model list. Any other level is refused, because the agents replace it without a word.
 
 ## Consequences
 

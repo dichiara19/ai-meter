@@ -70,10 +70,13 @@ The background waiter is the one piece shared by all three: a command that block
 
 The existing tool names are a public contract, so they stay. They gain T3's semantics:
 - `delegate_candidates` becomes the capabilities tool. Each candidate gets `billing` (`local`, `free`, `free_tier`, `plan`) and its room now (`remaining_percent`, `resets_at`, `can_start_now`). There is one ordered list, with `why` for each place.
+  - As built: the pool's room is in `pools`, as models share it, and a plan's in `plans`, which always lists every plan with its windows, reserve, resets and `status` (`ready`, `needs_agreement`, `unavailable` with the reason).
   - Antigravity, Claude Code and Codex appear with their models even when they cannot run, with the reason. This is where T3 shows only health and AI Meter shows room.
 - `delegate`:
   - adds `client_request_id` (idempotent; the same key with another payload is refused) and `target` (`runtime`, `model`, `options` such as reasoning effort) beside the existing pins;
+    - As built: no `target` object. `runtime`, `model` and `effort` are plain parameters like the pins, and each candidate lists the `efforts` it takes;
   - adds `mode: async | wait`, where `wait` is at most 45 s. `wait_seconds` keeps working;
+    - As built: no `mode: wait`, a name `mode` already uses for `read_only` and `modify`. `wait_seconds` (at most 50) does the same;
   - returns `next` while the task runs.
 - `delegate_result` takes T3's `task_status` role:
   - it returns the same shape as `delegate`, with `usage`: the pool's or plan's room before and after;

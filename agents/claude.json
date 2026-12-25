@@ -21,6 +21,7 @@
       "read_only": ["-p", "--output-format", "stream-json", "--verbose", "--no-session-persistence", "--safe-mode", "--restricted", "--strict-mcp-config", "--permission-prompts", "none", "--tools", "Read,Grep,Glob", "--model", "{model}"],
       "modify": ["-p", "--output-format", "stream-json", "--verbose", "--no-session-persistence", "--safe-mode", "--restricted", "--strict-mcp-config", "--permission-prompts", "none", "--tools", "Read,Grep,Glob,Edit,Write,Bash", "--permission-mode", "acceptEdits", "--allowedTools", "Bash", "--model", "{model}"]
     },
+    "effort": { "arguments": ["--effort", "{effort}"], "levels": ["low", "medium", "high", "xhigh", "max"] },
     "output": {
       "format": "jsonl (stream-json)",
       "end": "the result event",

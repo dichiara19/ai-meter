@@ -3,6 +3,7 @@
 // ("runtime@where"), the describe_dispatch errors by "runtime@where", the pools that refuse leases, the warnings,
 // the runtimes found and unsupported, the best-effort candidates (returned only with include_best_effort, counted
 // otherwise), the free-tier candidates (returned only with include_free_tier) and the budget a lease grants, the
+// state of the plans, given whatever is asked for (`plans`, absent as in an AI Meter that does not report it), the
 // tools it never answers (`silent`, as a relay that stays up but hangs), the room of a free pool when its lease is taken
 // (`headroom`), what get_limits answers (`limits`, `free_pools`, `read_at`), a plan's windows (`plan_windows`) and how
 // each fake agent behaves. A describe
@@ -25,6 +26,7 @@ const tools = {
     ...(scenario.best_effort && args.include_best_effort ? { best_effort: scenario.best_effort } : {}),
     ...(scenario.best_effort && !args.include_best_effort ? { best_effort_available: scenario.best_effort.length } : {}),
     pools: [],
+    ...(scenario.plans ? { plans: scenario.plans } : {}),
     excluded: scenario.excluded || [],
     runtimes: {
       found: scenario.found || [],
@@ -57,6 +59,7 @@ const tools = {
       output: { format: "jsonl", cost: "per request" },
       notes: [],
       ...(args.distro ? { distro: args.distro } : {}),
+      ...(args.effort ? { effort: args.effort } : {}),
       ...(scenario.warnings ? { warnings: scenario.warnings } : {}),
       ...(PLAN_AGENTS.includes(args.runtime) ? planDispatch(args) : {}),
       ...(args.managed ? managedDispatch(args) : {}),

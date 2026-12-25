@@ -53,7 +53,7 @@ const TOOLS = [
   {
     name: "delegate",
     description:
-      "Hand a self-contained task to a coding agent on a free model (or, with allow_plan, on one of the user's subscription plans), chosen with AI Meter: the first candidate in AI Meter's order " +
+      "Hand a self-contained task to a coding agent on a local or free model (or, with allow_plan, on one of the user's subscription plans), chosen with AI Meter: the first candidate in AI Meter's order " +
       "whose agent can be started here and whose pool has room. Returns a job id at once. Follow next while the job runs. " +
       "The workspace must be in a Git repository. read_only (default) gives the agent reading tools only, on a copy of the " +
       "files Git tracks or would track, without .env and other files whose names suggest secrets. modify runs it in a new " +
@@ -67,6 +67,7 @@ const TOOLS = [
         mode: choice("read_only (default) or modify.", "read_only", "modify"),
         ...needs,
         model: text("Only this model id."),
+        effort: choice("How long the model reasons. Only candidates that list it in efforts are used (see delegate_candidates). Default: the agent's own.", ...jobs.EFFORTS),
         runtime: text("Only this agent, such as pi or opencode."),
         where: choice("Only agents in this place.", "windows", "wsl"),
         distro: text("Only agents in this WSL distribution."),
@@ -108,7 +109,7 @@ const TOOLS = [
   },
   {
     name: "delegate_candidates",
-    description: "Where a task could run now for free, from AI Meter: candidates in order of suitability (the user's preferred models, room, track record on this PC, size, context), each with its context, reply size and why it stands there; each pool's room, why other models are left out and which agents were found. Starts nothing.",
+    description: "Where a task could run now, from AI Meter: candidates in order (local, free, then plans when asked for), each with its context, reply size, efforts and why it stands there; each pool's room; plans, the room and reset of every subscription plan and whether a task could use it, always; why other models are left out and which agents were found. Starts nothing.",
     inputSchema: { type: "object", properties: { ...needs, include_best_effort: bestEffort("Also list"), include_free_tier: freeTier("Also list"), include_plan: plan("Also list"), coordinator } },
   },
 ];

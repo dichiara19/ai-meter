@@ -67,6 +67,7 @@
       "read_only": ["-p", "--mode", "json", "--no-session", "--no-extensions", "--no-mcp", "--no-context-files", "--tools", "read,grep,find,ls", "--provider", "{provider}", "--model", "{model}"],
       "modify": ["-p", "--mode", "json", "--no-session", "--no-extensions", "--no-mcp", "--no-context-files", "--provider", "{provider}", "--model", "{model}"]
     },
+    "effort": { "arguments": ["--thinking", "{effort}"], "levels": ["minimal", "low", "medium", "high", "xhigh", "max"] },
     "output": {
       "format": "jsonl",
       "end": "the agent_settled event",

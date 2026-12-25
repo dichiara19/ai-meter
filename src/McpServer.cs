@@ -160,7 +160,9 @@ namespace AIMeter
                      "are priced but free within a daily allocation (Cloudflare Workers AI): a plugin must stop the agent when its " +
                      "priced requests reach the budget claim_capacity returns, so ask the user first. With include_plan and coordinator, also " +
                      "Claude Code, Codex or Antigravity CLI on a subscription plan the user allowed in Settings, drawing on room above the user's reserve, " +
-                     "never pay-as-you-go: billing included_in_plan, with the plan's windows. Nothing is started or reserved.",
+                     "never pay-as-you-go: billing included_in_plan, with the plan's windows. plans always says how every subscription plan stands, " +
+                     "asked for or not: each window's room, reserve and reset, and whether a task could use it (ready, needs_agreement, or unavailable " +
+                     "with the reason). efforts on a candidate are the reasoning efforts describe_dispatch takes for it. Nothing is started or reserved.",
                      new Dictionary<string, object>
                      {
                          { "service", service },
@@ -198,6 +200,7 @@ namespace AIMeter
                          { "distro", Property("string", "The candidate's WSL distribution, when it has one.") },
                          { "managed", Property("boolean", "The candidate's runtime.managed, when it has it: true for a copy of Pi that AI Meter keeps, which is described only when asked for so; false or omitted for the user's own installation. where and distro pick the copy.") },
                          { "mode", Enum("read_only (default): the agent can read but not change files. modify: it can change files; run it in a new Git worktree.", Dispatch.ReadOnly, Dispatch.Modify) },
+                         { "effort", Enum("How long the model reasons: one of the candidate's efforts. The agent's own default when omitted.", Dispatch.Efforts) },
                          { "workspace", Property("string", "The folder the task works in, as seen from where the plugin runs. A placeholder when omitted.") },
                          { "from", Enum("Where the plugin that starts the agent runs (default windows).", "windows", "wsl") },
                          { "coordinator", Property("string", "For a plan candidate: the service the coordinator runs on, as in list_candidates. Required for plans.") },
@@ -366,7 +369,7 @@ namespace AIMeter
                         PlansAllowed = Settings.Current == null ? null : Settings.Current.PlansAllowed(),
                         Reserves = Settings.Current == null ? null : Settings.Current.DelegationReserves,
                         ManagedPiPrefer = Settings.Current == null ? null : Settings.Current.ManagedPiPrefer,
-                    }, DateTime.Now, leases), scan);
+                    }, DateTime.Now, leases), scan, Json.Bool(args, "include_plan"));
                     break;
                 default: result = Suggest(snap.Providers); break;
             }
@@ -634,21 +637,45 @@ namespace AIMeter
         {
             return new Dictionary<string, object>
             {
-                { "service", plan.Service }, { "read_at", Time(plan.ReadAt) },
-                { "windows", plan.Windows.Select(w =>
-                    {
-                        var d = new Dictionary<string, object>
-                        {
-                            { "window", w.Window }, { "remaining_percent", Math.Round(w.RemainingPercent, 1) }, { "reserve_percent", w.ReservePercent },
-                            { "resets_at", w.ResetsAt.HasValue ? Time(w.ResetsAt.Value) : null },
-                        };
-                        if (w.Model != null) d["models"] = w.Model;
-                        return (object)d;
-                    }).ToList() },
+                { "service", plan.Service }, { "read_at", Time(plan.ReadAt) }, { "windows", PlanWindowsJson(plan.Windows) },
                 { "binding_window", plan.Binding == null ? null : plan.Binding.Name },
                 { "expiring", plan.Expiring },
                 { "coverage", "the plan's windows count everything the account uses, on every app and PC" },
             };
+        }
+
+        private static List<object> PlanWindowsJson(IEnumerable<PlanWindow> windows)
+        {
+            return windows.Select(w =>
+            {
+                var d = new Dictionary<string, object>
+                {
+                    { "window", w.Window }, { "remaining_percent", Math.Round(w.RemainingPercent, 1) }, { "reserve_percent", w.ReservePercent },
+                    { "resets_at", w.ResetsAt.HasValue ? Time(w.ResetsAt.Value) : null },
+                };
+                if (w.Model != null) d["models"] = w.Model;
+                return (object)d;
+            }).ToList();
+        }
+
+        /// <summary>
+        /// How a plan stands, whether or not the request asked for plans: ready (its models are among the candidates),
+        /// needs_agreement (it could take a task, but only include_plan, which takes the user's agreement, offers it) or
+        /// unavailable, with the reason and, when known, until when.
+        /// </summary>
+        private static Dictionary<string, object> PlanStateJson(PlanState s, bool requested)
+        {
+            var d = new Dictionary<string, object>
+            {
+                { "service", s.Service }, { "runtime", s.Runtime },
+                { "places", s.Places.Select(a => (object)Place(a.Runtime, a.Where, a.Distro)).ToList() },
+                { "status", s.Reason != null ? "unavailable" : requested ? "ready" : "needs_agreement" },
+                { "models", s.Models.Cast<object>().ToList() }, { "read_at", s.ReadAt.HasValue ? Time(s.ReadAt.Value) : null }, { "windows", PlanWindowsJson(s.Windows) },
+            };
+            if (s.Reason != null) d["reason"] = s.Reason;
+            if (s.Until.HasValue) d["until"] = Time(s.Until.Value);
+            if (s.Expiring) d["expiring"] = true;
+            return d;
         }
 
         /// <summary>A per-request cap: the catalogue value, or null with source "unknown".</summary>
@@ -823,7 +850,7 @@ namespace AIMeter
             }
 
             var plan = Dispatch.Describe(access, model, Json.Str(args, "mode"), Json.Str(args, "workspace"), Json.Str(args, "from") ?? "windows",
-                access.Distro ?? (Settings.Current == null ? null : Settings.Current.WslDistro), access.Version);
+                access.Distro ?? (Settings.Current == null ? null : Settings.Current.WslDistro), access.Version, Json.Str(args, "effort"));
             if (!plan.Supported) return ToolResult(new Dictionary<string, object> { { "supported", false }, { "reason", plan.Reason }, { "runtime", runtime }, { "where", access.Where } }, false);
             var described = DispatchJson(plan, access, pool);
             if (Candidates.IsFreeTier(free))
@@ -847,6 +874,7 @@ namespace AIMeter
                 { "notes", plan.Notes.Cast<object>().ToList() },
             };
             if (access.Distro != null) described["distro"] = access.Distro;
+            if (plan.Effort != null) described["effort"] = plan.Effort;
             if (plan.Managed)
             {
                 described["managed"] = true;
@@ -917,7 +945,7 @@ namespace AIMeter
             }
 
             var plan = Dispatch.Describe(access, model, Json.Str(args, "mode"), Json.Str(args, "workspace"), Json.Str(args, "from") ?? "windows",
-                access.Distro ?? (settings == null ? null : settings.WslDistro), access.Version);
+                access.Distro ?? (settings == null ? null : settings.WslDistro), access.Version, Json.Str(args, "effort"));
             if (!plan.Supported) return ToolResult(new Dictionary<string, object> { { "supported", false }, { "reason", plan.Reason }, { "runtime", runtime }, { "where", access.Where } }, false);
             return ToolResult(DispatchJson(plan, access, pool), false);
         }
@@ -951,7 +979,7 @@ namespace AIMeter
                 }, false);
             }
             var plan = Dispatch.Describe(c.Access, model, Json.Str(args, "mode"), Json.Str(args, "workspace"), Json.Str(args, "from") ?? "windows",
-                c.Access.Distro ?? (Settings.Current == null ? null : Settings.Current.WslDistro), c.Access.Version);
+                c.Access.Distro ?? (Settings.Current == null ? null : Settings.Current.WslDistro), c.Access.Version, Json.Str(args, "effort"));
             if (!plan.Supported) return ToolResult(new Dictionary<string, object> { { "supported", false }, { "reason", plan.Reason }, { "runtime", agent.Id }, { "where", c.Access.Where } }, false);
             var described = DispatchJson(plan, c.Access, c.Pool);
             described["billing"] = Candidates.BillingLocal;
@@ -960,9 +988,10 @@ namespace AIMeter
 
         /// <summary>
         /// list_candidates: the ordered candidates, the best-effort ones when asked for (or how many there would be),
-        /// each pool's room once, the exclusions and the runtimes found.
+        /// each pool's room once, how every subscription plan stands (plansRequested says whether the request accepts them),
+        /// the exclusions and the runtimes found.
         /// </summary>
-        private Dictionary<string, object> CandidatesJson(Selection s, RuntimeScan scan)
+        private Dictionary<string, object> CandidatesJson(Selection s, RuntimeScan scan, bool plansRequested)
         {
             Func<Candidate, Dictionary<string, object>> entry = c =>
             {
@@ -974,6 +1003,8 @@ namespace AIMeter
                     { "limits", c.Plan != null ? PlanLimitsJson(c) : LimitsJson(c.Provider, c.Model) },
                 };
                 d["billing"] = Candidates.BillingOf(c);
+                var efforts = Dispatch.EffortsOf(c.Access, c.Model.Id);
+                if (efforts.Count > 0) d["efforts"] = efforts.Cast<object>().ToList();
                 if (c.Plan != null) d["plan"] = PlanJson(c.Plan);
                 if (c.Local != null) d["local"] = LocalJson(c);
                 var warnings = Dispatch.Warnings(c.Access);
@@ -1001,7 +1032,7 @@ namespace AIMeter
             }).ToList();
             var result = new Dictionary<string, object>
             {
-                { "candidates", candidates }, { "pools", pools }, { "excluded", excluded },
+                { "candidates", candidates }, { "pools", pools }, { "plans", s.Plans.Select(p => (object)PlanStateJson(p, plansRequested)).ToList() }, { "excluded", excluded },
                 { "runtimes", new Dictionary<string, object>
                     {
                         { "found", scan.Found.Select(r => (object)Place(r.Runtime, r.Where, r.Distro, r.Managed)).ToList() },

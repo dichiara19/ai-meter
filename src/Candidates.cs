@@ -82,6 +82,7 @@ namespace AIMeter
             }
             SelectLocal(snap, runtimes, req, now, leases, result);
             SelectPlans(snap, runtimes, req, now, leases, result);
+            result.Plans = PlanStates(snap, runtimes, req, now, leases);
             result.Chosen = Ordered(result.Chosen, req, leases, now);
             result.BestEffort = Ordered(result.BestEffort, req, leases, now);
             return result;
@@ -886,8 +887,8 @@ namespace AIMeter
     }
 
     /// <summary>
-    /// The ordered candidates, the best-effort ones when asked for (or how many there would be), and the excluded
-    /// models, grouped by service, reason and time.
+    /// The ordered candidates, the best-effort ones when asked for (or how many there would be), the excluded models,
+    /// grouped by service, reason and time, and how every subscription plan stands, asked for or not.
     /// </summary>
     internal sealed class Selection
     {
@@ -895,6 +896,7 @@ namespace AIMeter
         public List<Candidate> BestEffort = new List<Candidate>();
         public int BestEffortAvailable;
         public readonly List<Exclusion> Excluded = new List<Exclusion>();
+        public List<PlanState> Plans = new List<PlanState>();
 
         public void Exclude(string service, string model, string reason, DateTime? until)
         {
