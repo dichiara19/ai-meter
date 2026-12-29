@@ -3,7 +3,10 @@
 // ("runtime@where"), the describe_dispatch errors by "runtime@where", the pools that refuse leases, the warnings,
 // the runtimes found and unsupported, the best-effort candidates (returned only with include_best_effort, counted
 // otherwise), the free-tier candidates (returned only with include_free_tier) and the budget a lease grants, the
-// tools it never answers (`silent`, as a relay that stays up but hangs), and how each fake agent behaves. A describe
+// state of the plans, given whatever is asked for (`plans`, absent as in an AI Meter that does not report it), the
+// tools it never answers (`silent`, as a relay that stays up but hangs), the room of a free pool when its lease is taken
+// (`headroom`), what get_limits answers (`limits`, `free_pools`, `read_at`), a plan's windows (`plan_windows`) and how
+// each fake agent behaves. A describe
 // with managed: true is answered as AI Meter's managed Pi, on Windows or inside WSL (see managedDispatch for git_bash,
 // pi_config and the copy inside WSL); runtimes carries scenario.found, managed_runtimes and environment.
 
@@ -23,6 +26,7 @@ const tools = {
     ...(scenario.best_effort && args.include_best_effort ? { best_effort: scenario.best_effort } : {}),
     ...(scenario.best_effort && !args.include_best_effort ? { best_effort_available: scenario.best_effort.length } : {}),
     pools: [],
+    ...(scenario.plans ? { plans: scenario.plans } : {}),
     excluded: scenario.excluded || [],
     runtimes: {
       found: scenario.found || [],
@@ -40,6 +44,8 @@ const tools = {
     if (error) return { error };
     if ((scenario.unsupported || []).includes(args.runtime + "@" + args.where)) return { supported: false, reason: "not verified here", runtime: args.runtime, where: args.where };
     return {
+      // dispatchPool: the pool AI Meter names for the dispatch, to test a lease taken on another pool.
+      ...(scenario.dispatchPool ? { pool: scenario.dispatchPool } : {}),
       supported: true,
       runtime: args.runtime,
       where: args.where,
@@ -53,6 +59,7 @@ const tools = {
       output: { format: "jsonl", cost: "per request" },
       notes: [],
       ...(args.distro ? { distro: args.distro } : {}),
+      ...(args.effort ? { effort: args.effort } : {}),
       ...(scenario.warnings ? { warnings: scenario.warnings } : {}),
       ...(PLAN_AGENTS.includes(args.runtime) ? planDispatch(args) : {}),
       ...(args.managed ? managedDispatch(args) : {}),
@@ -65,11 +72,19 @@ const tools = {
     if ((scenario.refuse || []).includes(pool)) return { refused: true, pool, headroom: { blocking: { reason: onPlan ? "plan_reserve" : "leased" } } };
     return {
       lease_id: "lease-" + ++leases, pool, expires_at: "2026-11-02T12:00:00+01:00", ...(scenario.budget ? { budget: scenario.budget } : {}),
-      ...(onPlan ? { billing: "included_in_plan", plan: { service: args.service, binding_window: "5h", windows: PLAN_WINDOWS, expiring: false } } : {}),
+      ...(onPlan ? { billing: "included_in_plan", plan: { service: args.service, binding_window: "5h", windows: scenario.plan_windows || PLAN_WINDOWS, expiring: false } } : {}),
+      ...(scenario.headroom ? { billing: "free", headroom: scenario.headroom } : {}),
     };
   },
   release_capacity: (args) => ({ lease_id: args.lease_id, released: true }),
-  get_limits: (args) => ({ services: [{ service: args.service, read_at: "2026-11-02T14:00:00+01:00", limits: [{ name: "Session 5 h", kind: "5h", remaining_percent: 55, resets_at: "2026-11-02T15:00:00+01:00" }] }] }),
+  get_limits: (args) => ({
+    services: [{
+      service: args.service,
+      read_at: scenario.read_at || "2026-11-02T14:00:00+01:00",
+      limits: scenario.limits || [{ name: "Session 5 h", kind: "5h", window: "5h", used_percent: 45, remaining_percent: 55, resets_at: "2026-11-02T15:00:00+01:00" }],
+      ...(scenario.free_pools ? { free_pools: scenario.free_pools } : {}),
+    }],
+  }),
 };
 
 /**
@@ -85,7 +100,7 @@ function onlyManaged(args) {
 }
 
 // Plan agents (ADR 0003): AI Meter describes them with a clean environment, a sign-in check and the plan's billing.
-const PLAN_AGENTS = ["claude", "codex"];
+const PLAN_AGENTS = ["claude", "codex", "antigravity"];
 const PLAN_WINDOWS = [{ window: "5h", remaining_percent: 60, reserve_percent: 40, resets_at: "2026-11-02T15:00:00+01:00" }];
 
 function planDispatch(args) {
@@ -96,7 +111,9 @@ function planDispatch(args) {
     environment: { FAKE_AGENT_MODE: args.mode, ...(scenario.env_file ? { FAKE_ENV_FILE: scenario.env_file } : {}), ...(scenario.plan_environment || {}) },
     sign_in_check: args.runtime === "claude"
       ? { program: process.execPath, arguments: [agent, "signin", "claude", signIn], json_field: "authMethod", expect: "claude.ai" }
-      : { program: process.execPath, arguments: [agent, "signin", "codex", signIn], text: "Logged in using ChatGPT" },
+      : args.runtime === "antigravity"
+        ? { program: process.execPath, arguments: [agent, "signin", "antigravity", signIn], text: "(Google OAuth)" }
+        : { program: process.execPath, arguments: [agent, "signin", "codex", signIn], text: "Logged in using ChatGPT" },
   };
 }
 

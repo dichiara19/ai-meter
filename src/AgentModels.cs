@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Net;
 using System.Text.RegularExpressions;
 
 namespace AIMeter
@@ -21,6 +22,10 @@ namespace AIMeter
         public int Order;
         /// <summary>The name the list shows; null when it gives none.</summary>
         public string Name;
+        /// <summary>The address the agent sends the model's requests to, where its list names one (Pi's models.json); null otherwise.</summary>
+        public string BaseUrl;
+        /// <summary>The reasoning efforts the list says the model takes, weakest first; empty for none, null when it does not say.</summary>
+        public string[] Efforts;
 
         public bool Priced { get { return (InputPrice ?? 0) > 0 || (OutputPrice ?? 0) > 0; } }
     }
@@ -58,13 +63,16 @@ namespace AIMeter
     /// - "pi": Pi's bundled catalogue, one file per provider, entries with id, provider, type ("chat" models are the
     ///   ones Pi runs as a coding agent, with tool calling), contextWindow, maxTokens, reasoning and cost;
     /// - "models.dev": the models.dev catalogue OpenCode caches, providers with models carrying tool_call, limit and cost;
+    /// - "pi-custom": the user's own Pi configuration (~/.pi/agent/models.json): providers with a baseUrl and models
+    ///   with id, name, contextWindow, maxTokens, reasoning, cost and perhaps a baseUrl of their own. It states no tool
+    ///   support, so Tools stays null;
     /// - "codex": the list Codex caches of the models its ChatGPT sign-in offers (models with slug, display_name,
-    ///   visibility, priority and context_window), all under the provider "openai". Only models it lists for people to
-    ///   pick (visibility "list") are kept; nothing else in the file is used.
+    ///   visibility, priority, context_window and supported_reasoning_levels), all under the provider "openai". Only
+    ///   models it lists for people to pick (visibility "list") are kept; nothing else in the file is used.
     /// </summary>
     internal static class AgentModels
     {
-        public static readonly string[] Formats = { "pi", "models.dev", "codex" };
+        public static readonly string[] Formats = { "pi", "models.dev", "codex", "pi-custom" };
 
         private static readonly Dictionary<string, Tuple<DateTime, Dictionary<string, Dictionary<string, AgentModel>>>> Cache =
             new Dictionary<string, Tuple<DateTime, Dictionary<string, Dictionary<string, AgentModel>>>>(StringComparer.OrdinalIgnoreCase);
@@ -160,11 +168,46 @@ namespace AIMeter
                     {
                         Id = slug, Name = Json.Str(e, "display_name"), Tools = true, Order = (int)(Json.Num(e, "priority") ?? int.MaxValue),
                         Context = (long)(Json.Num(e, "context_window") ?? 0),
+                        Efforts = RuntimeKind.Objects(e, "supported_reasoning_levels").Select(l => Json.Str(l, "effort")).Where(Dispatch.Efforts.Contains).ToArray(),
                     });
+                }
+            }
+            else if (format == "pi-custom")
+            {
+                var providers = Json.Obj(doc, "providers");
+                if (providers == null) return null;
+                foreach (var p in providers)
+                {
+                    var provider = p.Value as Dictionary<string, object>;
+                    var list = provider != null && provider.ContainsKey("models") ? provider["models"] as object[] : null;
+                    if (list == null) continue;
+                    foreach (var e in list.OfType<Dictionary<string, object>>())
+                    {
+                        var m = FromPi(e);
+                        m.Tools = null;
+                        m.Name = Json.Str(e, "name");
+                        m.BaseUrl = Json.Str(e, "baseUrl") ?? Json.Str(provider, "baseUrl");
+                        if (m.Id != null) add(p.Key, m);
+                    }
                 }
             }
             else return null;
             return result;
+        }
+
+        /// <summary>
+        /// The port of an address on this PC's loopback interface (127.0.0.1, localhost or ::1), or 0 for any other. Only
+        /// such an address makes a model local: a paid service's look-alike model id never does.
+        /// </summary>
+        internal static int LoopbackPort(string baseUrl)
+        {
+            Uri uri;
+            if (string.IsNullOrEmpty(baseUrl) || !Uri.TryCreate(baseUrl, UriKind.Absolute, out uri) || (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps)) return 0;
+            // Uri writes ::1 in full, so addresses are compared as addresses.
+            IPAddress address;
+            bool loopback = string.Equals(uri.Host, "localhost", StringComparison.OrdinalIgnoreCase) ||
+                (IPAddress.TryParse(uri.DnsSafeHost, out address) && (address.Equals(IPAddress.Loopback) || address.Equals(IPAddress.IPv6Loopback)));
+            return loopback ? uri.Port : 0;
         }
 
         /// <summary>Pi's entries: objects with an id and a provider, at any depth (Pi groups them by API).</summary>
@@ -188,8 +231,21 @@ namespace AIMeter
                 Tools = type == null ? (bool?)null : type == "chat",
                 Reasoning = e.ContainsKey("reasoning") ? Json.Bool(e, "reasoning") : (bool?)null,
                 Context = (long)(Json.Num(e, "contextWindow") ?? 0), MaxOutput = (long)(Json.Num(e, "maxTokens") ?? 0),
-                InputPrice = Json.Num(cost, "input"), OutputPrice = Json.Num(cost, "output"),
+                InputPrice = Json.Num(cost, "input"), OutputPrice = Json.Num(cost, "output"), Efforts = PiEfforts(e),
             };
+        }
+
+        /// <summary>
+        /// The efforts Pi applies to a model, by its own rule (getSupportedThinkingLevels, the same in 1.5.2 and 1.12.0): a
+        /// model that reasons takes every level but xhigh and max, which need an entry in its thinkingLevelMap; a null
+        /// entry takes a level out. Pi replaces any other level without a word, so it must not be offered.
+        /// </summary>
+        private static string[] PiEfforts(Dictionary<string, object> e)
+        {
+            if (!e.ContainsKey("reasoning")) return null;
+            if (!Json.Bool(e, "reasoning")) return new string[0];
+            var map = Json.Obj(e, "thinkingLevelMap") ?? new Dictionary<string, object>();
+            return Dispatch.Efforts.Where(level => map.ContainsKey(level) ? map[level] != null : level != "xhigh" && level != "max").ToArray();
         }
 
         private static AgentModel FromModelsDev(string id, Dictionary<string, object> e)

@@ -3,11 +3,11 @@
 
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import * as jobs from "../scripts/lib/jobs.mjs";
 import * as report from "../scripts/lib/report.mjs";
 import { Activity } from "../scripts/lib/activity.mjs";
@@ -131,6 +131,39 @@ test("pins narrow the candidates, and no match fails the job with AI Meter's exc
   assert.equal(calls().filter((c) => c.tool === "claim_capacity").length, 1);
 });
 
+test("an effort picks the first candidate that takes it, goes to describe_dispatch and shows in the report", async () => {
+  const thinks = { ...openCode, efforts: ["low", "high"] };
+  const { workspace, calls } = setUp({ candidates: [pi, thinks] });
+  const job = await jobs.wait(jobs.start({ task: "x", workspace, effort: "high" }).id, 20);
+  assert.equal(job.status, "completed", JSON.stringify({ error: job.error, skipped: job.skipped }));
+  assert.equal(job.candidate.runtime, "opencode", "a candidate that lists no effort would ignore it");
+  assert.equal(job.candidate.effort, "high");
+  assert.deepEqual(calls().filter((c) => c.tool === "describe_dispatch").map((c) => c.arguments.effort), ["high"]);
+
+  const plain = await jobs.wait(jobs.start({ task: "x", workspace }).id, 20);
+  assert.equal(plain.candidate.runtime, "pi");
+  assert.equal("effort" in plain.candidate, false);
+  assert.equal("effort" in calls().filter((c) => c.tool === "describe_dispatch").at(-1).arguments, false);
+});
+
+test("an effort nobody takes fails the job with those on offer, before anything is claimed", async () => {
+  const { workspace, calls } = setUp({ candidates: [pi, { ...openCode, efforts: ["high", "low"] }] });
+  const none = await jobs.wait(jobs.start({ task: "x", workspace, effort: "max" }).id, 20);
+  assert.equal(none.status, "failed");
+  assert.match(none.error, /takes effort max; .* offer low, high\./);
+  const fixed = await jobs.wait(jobs.start({ task: "x", workspace, runtime: "pi", effort: "low" }).id, 20);
+  assert.match(fixed.error, /takes a choice of effort\. Leave effort out/);
+  assert.equal(calls().filter((c) => c.tool === "claim_capacity").length, 0);
+  assert.throws(() => jobs.start({ task: "x", workspace, effort: "ultra" }), /effort must be one of minimal, low/);
+});
+
+test("a retry with another effort is another task", () => {
+  const { workspace } = setUp({ candidates: [{ ...pi, efforts: ["low", "high"] }] });
+  const first = jobs.start({ task: "x", workspace, effort: "low", client_request_id: "effort-1" });
+  assert.equal(jobs.start({ task: "x", workspace, effort: "low", client_request_id: "effort-1" }).id, first.id);
+  assert.throws(() => jobs.start({ task: "x", workspace, effort: "high", client_request_id: "effort-1" }), /used for a different task/);
+});
+
 test("a WSL candidate's distribution goes back to describe_dispatch, and its warnings reach the report", async () => {
   const inUbuntu = { ...pi, runtime: { name: "pi", where: "wsl", distro: "Ubuntu-24.04" }, warnings: ["openrouter_byok_fallback"] };
   const { workspace, calls } = setUp({ candidates: [inUbuntu], warnings: ["openrouter_byok_fallback"] });
@@ -139,7 +172,7 @@ test("a WSL candidate's distribution goes back to describe_dispatch, and its war
   assert.equal(job.status, "completed");
   assert.equal(calls().find((c) => c.tool === "describe_dispatch").arguments.distro, "Ubuntu-24.04");
   assert.equal(job.candidate.distro, "Ubuntu-24.04");
-  assert.deepEqual(job.warnings, ["openrouter_byok_fallback"]);
+  assert.deepEqual(job.warnings, ["openrouter_byok_fallback", "agent_used_no_tools"]);
   assert.equal(job.summary.paid_request, false, "a zero price does not stop the agent");
 });
 
@@ -361,8 +394,8 @@ test("the names that suggest secrets", () => {
   for (const name of [".env.example", ".env.sample", "env.ts", "src/environment.js", "keyboard.txt", "id.txt"]) assert.ok(!looksSecret(name), name);
 });
 
-test("the MCP server lists its tools and runs a delegation", async () => {
-  const { folder, workspace } = setUp({ candidates: [pi] });
+/** The plugin's MCP server on stdio: send a message, await the answer to an id, and every line it wrote. */
+function mcpServer() {
   const server = spawn(process.execPath, [join(here, "..", "scripts", "mcp-server.mjs")], { stdio: ["pipe", "pipe", "inherit"] });
   const answers = [];
   let buffer = "";
@@ -379,6 +412,12 @@ test("the MCP server lists its tools and runs a delegation", async () => {
     for (let i = 0; i < 200 && !answers.find((a) => a.id === id); i++) await new Promise((resolve) => setTimeout(resolve, 100));
     return answers.find((a) => a.id === id);
   };
+  return { server, answers, send, answer };
+}
+
+test("the MCP server lists its tools and runs a delegation", async () => {
+  const { folder, workspace } = setUp({ candidates: [pi] });
+  const { server, answers, send, answer } = mcpServer();
 
   // A failed assertion must not leave the server running: node --test would wait for it.
   try {
@@ -389,7 +428,10 @@ test("the MCP server lists its tools and runs a delegation", async () => {
     send({ id: 4, method: "tools/call", params: { name: "delegate", arguments: { task: "hi", workspace: join(folder, "missing") } } });
 
     assert.equal((await answer(1)).result.serverInfo.name, "ai-meter-delegate");
-    assert.deepEqual((await answer(2)).result.tools.map((t) => t.name), ["delegate", "delegate_result", "delegate_status", "delegate_cancel", "delegate_candidates"]);
+    assert.deepEqual((await answer(2)).result.tools.map((t) => t.name), ["delegate", "delegate_result", "delegate_wait", "delegate_status", "delegate_cancel", "delegate_candidates"]);
+    // Codex asks the user before a tool that does not say it is read-only: only starting and cancelling a task are not.
+    assert.deepEqual((await answer(2)).result.tools.filter((t) => t.annotations.readOnlyHint !== true).map((t) => t.name), ["delegate", "delegate_cancel"]);
+    assert.equal((await answer(2)).result.tools[0].annotations.openWorldHint, true, "a task sends files to a provider");
     const delegated = (await answer(3)).result.structuredContent;
     assert.equal(delegated.status, "completed");
     assert.equal(delegated.answer, "echo: hi");
@@ -589,7 +631,7 @@ test("the plugin's version lives in its manifests only, and they agree", async (
   assert.equal(manifest("plugin.json").version, manifest(".claude-plugin/plugin.json").version);
   assert.equal(VERSION, manifest("plugin.json").version);
   for (const file of ["scripts/mcp-server.mjs", "scripts/lib/meter.mjs"]) assert.doesNotMatch(readFileSync(join(here, "..", file), "utf8"), /"\d+\.\d+\.\d+"/, file + " has a version of its own");
-  for (const file of ["mcp.json", ".mcp.json"]) assert.ok(manifest(file).mcpServers["ai-meter-delegate"].args[0].endsWith("scripts/mcp-server.mjs"), file);
+  for (const file of ["mcp.json", ".mcp.json", "mcp_config.json"]) assert.ok(manifest(file).mcpServers["ai-meter-delegate"].args[0].endsWith("scripts/mcp-server.mjs"), file);
 });
 
 test("a modify review shows the files the agent created, without committing them", async () => {
@@ -667,11 +709,22 @@ test("activity keeps the last calls and commands, and counts the earlier ones", 
   assert.equal(activity.earlier_commands_left_out, 35);
 });
 
-test("a run without tool calls has no activity", async () => {
+test("a completed run without tool calls has no activity, and says that the agent opened nothing", async () => {
   const { workspace } = setUp({ candidates: [pi] });
   const job = await jobs.wait(jobs.start({ task: "x", workspace }).id, 20);
   assert.equal(job.summary.activity, null);
   assert.equal(report.full(job, jobs.root()).activity, undefined);
+  assert.deepEqual(report.full(job, jobs.root()).warnings, ["agent_used_no_tools"]);
+});
+
+test("on the command line, a flag without a value is true, and true and false are still taken", () => {
+  const { calls } = setUp({ candidates: [pi] });
+  const cli = (...args) => execFileSync(process.execPath, [join(here, "..", "scripts", "delegate.mjs"), "candidates", ...args], { encoding: "utf8" });
+  cli("--include-plan", "--include-free-tier", "--service", "openrouter");
+  cli("--include-plan", "false", "--include-best-effort", "true");
+  const [bare, valued] = calls().filter((c) => c.tool === "list_candidates").map((c) => c.arguments);
+  assert.deepEqual(bare, { tools: true, include_plan: true, include_free_tier: true, service: "openrouter" });
+  assert.deepEqual(valued, { tools: true, include_plan: false, include_best_effort: true });
 });
 
 test("errors the agent recovered from are reported apart, so a completed task shows no error", async () => {
@@ -782,7 +835,7 @@ test("a managed Pi candidate is described as managed, and a read-only task says 
   const job = await jobs.wait(jobs.start({ task: "x", workspace }).id, 20);
 
   assert.equal(job.status, "completed", job.error || "");
-  assert.equal(job.warnings, undefined, "a missing auth.json gives nothing to redact");
+  assert.deepEqual(job.warnings, ["agent_used_no_tools"], "a missing auth.json gives nothing to redact");
   assert.equal(calls().find((c) => c.tool === "describe_dispatch").arguments.managed, true);
   assert.equal(calls().find((c) => c.tool === "claim_capacity").arguments.managed, true, "the claim names the managed copy too: AI Meter takes a call without it for the user's own Pi");
   assert.deepEqual(job.candidate, { service: "openrouter", model: "a:free", runtime: "pi", where: "windows", managed: true, pool: "openrouter:free" });
@@ -1051,7 +1104,7 @@ test("before the task, an odd count is waited out: the keys are read once AI Met
   await finished;
 
   assert.equal(job.status, "completed", job.error || "");
-  assert.equal(job.warnings, undefined);
+  assert.deepEqual(job.warnings, ["agent_used_no_tools"]);
 });
 
 test("before the task, a count that stays odd skips the managed candidate", async () => {
@@ -1255,7 +1308,7 @@ test("an agent that is not the managed copy is never redacted, whatever its answ
   const job = await jobs.wait(jobs.start({ task: keys[0], workspace }).id, 20);
 
   assert.equal(job.summary.answer, "echo: " + keys[0], "only the managed copy's keys are looked for");
-  assert.equal(job.warnings, undefined);
+  assert.deepEqual(job.warnings, ["agent_used_no_tools"]);
 });
 
 test("an agent that exits without explaining itself in its events gets its exit code and the start of its error output in the error", async () => {
@@ -1289,4 +1342,336 @@ test("activity keeps 50 file paths, and counts the others", () => {
   assert.equal(shown.files_written.length, 50);
   assert.equal(shown.files_written.at(-1), "f49.js");
   assert.equal(shown.more_files_left_out, 5, "a file written twice counts once");
+});
+
+test("a repeated client_request_id returns the job already started, and one reused for another task is refused", async () => {
+  const { workspace, calls } = setUp({ candidates: [pi] });
+  const first = jobs.start({ task: "x", workspace, client_request_id: "retry-1" });
+  const again = jobs.start({ task: "x", workspace, client_request_id: "retry-1" });
+
+  assert.equal(again.id, first.id);
+  assert.equal(again.reused, true);
+  assert.throws(() => jobs.start({ task: "y", workspace, client_request_id: "retry-1" }), /used for a different task/);
+  assert.throws(() => jobs.start({ task: "x", workspace, client_request_id: "" }), /client_request_id must be/);
+  const job = await jobs.wait(first.id, 20);
+  assert.equal(job.status, "completed", JSON.stringify({ error: job.error, skipped: job.skipped }));
+  assert.equal(jobs.list().length, 1, "one job for the two calls");
+  assert.equal(calls().filter((c) => c.tool === "claim_capacity").length, 1);
+  assert.equal(report.full(job, jobs.root()).client_request_id, "retry-1");
+});
+
+test("the MCP server tells a coordinator what to do while a job runs, and never to poll", async () => {
+  const { workspace } = setUp({ candidates: [pi], behaviour: { pi: "hang" } });
+  for (const [clientName, wakes] of [["claude-code", true], ["antigravity-client", true], ["codex-mcp-client", false]]) {
+    const { server, send, answer } = mcpServer();
+    try {
+      send({ id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", clientInfo: { name: clientName } } });
+      send({ id: 2, method: "tools/call", params: { name: "delegate", arguments: { task: "x", workspace } } });
+      const running = (await answer(2)).result.structuredContent;
+      assert.notEqual(running.status, "completed");
+      assert.match(running.next, wakes ? /wait_command as a background command/ : /call delegate_wait/, clientName);
+      if (clientName === "antigravity-client") assert.match(running.next, /WaitMsBeforeAsync/);
+      assert.match(running.next, /Do not/);
+      assert.match(running.wait_command, new RegExp("'wait' '" + running.job_id + "'$"));
+      await jobs.cancel(running.job_id);
+    } finally {
+      server.stdin.end();
+      server.kill();
+    }
+  }
+});
+
+test("for Antigravity CLI, the MCP server strips toolSummary and caps inline results within 8 KB", async () => {
+  const { workspace, calls } = setUp({ candidates: [pi] });
+  const { server, send, answer } = mcpServer();
+  try {
+    send({ id: 1, method: "initialize", params: { protocolVersion: "2025-11-25", clientInfo: { name: "antigravity-client", version: "v1.0.0" } } });
+    send({ id: 2, method: "tools/call", params: { name: "delegate_candidates", arguments: { toolSummary: "List delegation candidates" } } });
+    const listed = await answer(2);
+    assert.equal(listed.result.isError, undefined);
+    const meterArgs = calls().find((c) => c.tool === "list_candidates").arguments;
+    assert.equal(meterArgs.toolSummary, undefined, "toolSummary must not be forwarded to AI Meter");
+    assert.equal(meterArgs.coordinator, "antigravity");
+
+    const hugeTask = "a".repeat(12000);
+    send({ id: 3, method: "tools/call", params: { name: "delegate", arguments: { task: hugeTask, workspace, wait_seconds: 20, toolSummary: "Run huge task" } } });
+    const done = (await answer(3)).result;
+    assert.ok(Buffer.byteLength(done.content[0].text, "utf8") <= 8000, "inline text stays within 8 KB");
+    assert.equal(done.structuredContent.status, "completed");
+    assert.equal(done.structuredContent.result_truncated, true);
+    assert.equal(done.structuredContent.answer_truncated, true);
+    assert.match(done.structuredContent.full_report_note, /job\.json/);
+    // A report cut to fit stays unread, so it is listed again, until delegate_result returns it.
+    send({ id: 4, method: "tools/call", params: { name: "delegate_candidates", arguments: {} } });
+    assert.deepEqual((await answer(4)).result.structuredContent.ended_jobs.map((j) => j.job_id), [done.structuredContent.job_id]);
+    send({ id: 5, method: "tools/call", params: { name: "delegate_result", arguments: { job_id: done.structuredContent.job_id } } });
+    await answer(5);
+    send({ id: 6, method: "tools/call", params: { name: "delegate_candidates", arguments: {} } });
+    assert.equal((await answer(6)).result.structuredContent.ended_jobs, undefined);
+  } finally {
+    server.stdin.end();
+    server.kill();
+  }
+});
+
+test("fitLimit leaves small results alone and compacts large reports, delegate_wait and delegate_candidates", () => {
+  const small = { job_id: "j1", status: "completed", answer: "ok" };
+  assert.equal(report.fitLimit(small, 8000), small);
+
+  const manyCandidates = {
+    candidates: Array.from({ length: 60 }, (_, i) => ({ service: "openrouter", model: "m/" + i + ":free", runtime: "pi", where: "wsl", pool: "p", why: "x".repeat(200) })),
+    pools: [{ pool: "p" }],
+    excluded: [{ service: "s", reason: "runtime_has_no_key", count: 5, models: Array.from({ length: 200 }, (_, i) => "model-" + i) }],
+    runtimes: { found: [] },
+  };
+  const fittedCandidates = report.fitLimit(manyCandidates, 4000);
+  assert.ok(Buffer.byteLength(JSON.stringify(fittedCandidates), "utf8") <= 4000);
+  assert.equal(fittedCandidates.result_truncated, true);
+  assert.ok(fittedCandidates.candidates.length >= 1);
+
+  // Every plan's room is given even when the rest barely fits.
+  const plans = ["claude", "openai", "antigravity"].map((service) => ({
+    service, status: "needs_agreement", models: Array.from({ length: 40 }, (_, i) => service + "-model-" + i), places: [{ name: service, where: "wsl" }],
+    windows: [{ window: "5h", remaining_percent: 60, reserve_percent: 40, resets_at: "2026-11-02T15:00:00+01:00" }],
+  }));
+  const fittedPlans = report.fitLimit({ ...manyCandidates, plans }, 2500);
+  assert.ok(Buffer.byteLength(JSON.stringify(fittedPlans), "utf8") <= 2500);
+  assert.deepEqual(fittedPlans.plans.map((p) => [p.service, p.status, p.windows[0].remaining_percent]), [["claude", "needs_agreement", 60], ["openai", "needs_agreement", 60], ["antigravity", "needs_agreement", 60]]);
+
+  const waited = {
+    ended: [
+      { job_id: "j1", status: "completed", answer: "x".repeat(6000), logs: { events: "/tmp/e" } },
+      { job_id: "j2", status: "completed", answer: "y".repeat(6000), logs: { events: "/tmp/e2" } },
+    ],
+    running: [],
+  };
+  const fittedWaited = report.fitLimit(waited, 4000);
+  assert.ok(Buffer.byteLength(JSON.stringify(fittedWaited), "utf8") <= 4000);
+  assert.equal(fittedWaited.result_truncated, true);
+  assert.deepEqual(fittedWaited.ended.map((j) => j.job_id), ["j1", "j2"]);
+});
+
+test("delegate_wait returns an ended job's report; ended jobs not yet read are listed on every answer until read", async () => {
+  const { workspace } = setUp({ candidates: [pi] });
+  const { server, send, answer } = mcpServer();
+  try {
+    send({ id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", clientInfo: { name: "codex-mcp-client" } } });
+    send({ id: 2, method: "tools/call", params: { name: "delegate", arguments: { task: "a", workspace } } });
+    const first = (await answer(2)).result.structuredContent;
+    send({ id: 3, method: "tools/call", params: { name: "delegate_wait", arguments: { job_ids: [first.job_id], wait_seconds: 20 } } });
+    const waited = (await answer(3)).result.structuredContent;
+    assert.equal(waited.ended[0].job_id, first.job_id);
+    assert.equal(waited.ended[0].answer, "echo: a", JSON.stringify({ status: waited.ended[0].status, error: waited.ended[0].error, skipped: waited.ended[0].skipped }));
+    assert.equal(waited.next, undefined, "nothing left to wait for");
+
+    send({ id: 4, method: "tools/call", params: { name: "delegate", arguments: { task: "b", workspace } } });
+    const second = (await answer(4)).result.structuredContent;
+    const secondEnded = await jobs.wait(second.job_id, 60);   // A cold start on Windows has taken over 20 s.
+    assert.equal(secondEnded.status, "completed", JSON.stringify({ error: secondEnded.error, session: secondEnded.session }));
+    send({ id: 5, method: "tools/call", params: { name: "delegate_status", arguments: {} } });
+    assert.equal((await answer(5)).result.structuredContent.ended_jobs, undefined, "a list of jobs already shows them");
+    send({ id: 6, method: "tools/call", params: { name: "delegate_candidates", arguments: {} } });
+    const noticed = (await answer(6)).result.structuredContent;
+    assert.deepEqual(noticed.ended_jobs.map((j) => j.job_id), [second.job_id], "the first job's report was read; only the second is listed");
+    send({ id: 7, method: "tools/call", params: { name: "delegate_result", arguments: { job_id: second.job_id } } });
+    await answer(7);
+    send({ id: 8, method: "tools/call", params: { name: "delegate_candidates", arguments: {} } });
+    assert.equal((await answer(8)).result.structuredContent.ended_jobs, undefined, "reading the report marks it read");
+  } finally {
+    server.stdin.end();
+    server.kill();
+  }
+});
+
+test("the wait command ends when the job does and prints its report, for a coordinator woken by background commands", async () => {
+  const { workspace } = setUp({ candidates: [pi], behaviour: { pi: "hang" } });
+  const { id } = jobs.start({ task: "x", workspace });
+  await waitFor(id, "running");
+  const waiter = spawn(process.execPath, [join(here, "..", "scripts", "delegate.mjs"), "wait", id], { stdio: ["ignore", "pipe", "inherit"] });
+  let printed = "";
+  waiter.stdout.on("data", (chunk) => (printed += chunk));
+  const exited = new Promise((resolve) => waiter.on("exit", resolve));
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+    assert.equal(waiter.exitCode, null, "it waits while the job runs");
+    await jobs.cancel(id);
+    assert.equal(await exited, 0);
+    const result = JSON.parse(printed);
+    assert.equal(result.ended[0].job_id, id);
+    assert.equal(result.ended[0].status, "cancelled");
+    assert.ok(existsSync(join(jobs.root(), id, "delivered")), "the printed report counts as read");
+  } finally {
+    waiter.kill();
+  }
+});
+
+function codexStop(session_id, extra = {}) {
+  const root = join(here, "..");
+  const hooks = JSON.parse(readFileSync(join(root, "plugin.json"), "utf8")).extensions["com.openai"].hooks;
+  const command = JSON.parse(readFileSync(join(root, hooks), "utf8")).hooks.Stop[0].hooks[0];
+  const output = execFileSync(process.platform === "win32" ? command.commandWindows : command.command, {
+    shell: true, env: { ...process.env, PLUGIN_ROOT: root }, encoding: "utf8",
+    input: JSON.stringify({ hook_event_name: "Stop", session_id, stop_hook_active: false, ...extra }),
+  });
+  return output ? JSON.parse(output) : null;
+}
+
+test("Codex shares a server across threads but only the owning thread sees a reminder or unread end", async () => {
+  const { workspace } = setUp({ candidates: [pi] });
+  const { server, send, answer } = mcpServer();
+  const invoke = async (id, threadId, name, args = {}) => {
+    send({ id, method: "tools/call", params: { name, arguments: args, _meta: { threadId, sessionId: "root" } } });
+    return (await answer(id)).result.structuredContent;
+  };
+  try {
+    send({ id: 1, method: "initialize", params: { clientInfo: { name: "codex-mcp-client" } } });
+    const job = await invoke(2, "root", "delegate", { task: "private task", workspace });
+    await jobs.wait(job.job_id, 30);
+    assert.equal(codexStop("other"), null);
+    assert.equal(codexStop("root", { stop_hook_active: true }), null);
+    assert.equal(codexStop("root", { hook_event_name: "SubagentStop" }), null);
+    assert.equal(codexStop(undefined), null);
+    const reminder = codexStop("root");
+    assert.equal(reminder.decision, "block");
+    assert.match(reminder.reason, /delegate_result/);
+    assert.ok(reminder.reason.includes(job.job_id));
+    assert.doesNotMatch(reminder.reason, /private task/);
+    assert.equal((await invoke(3, "other", "delegate_candidates")).ended_jobs, undefined);
+    assert.equal((await invoke(4, "root", "delegate_candidates")).ended_jobs[0].job_id, job.job_id);
+    assert.equal((await invoke(5, "root", "delegate_result", { job_id: job.job_id })).answer, "echo: private task");
+    assert.equal(codexStop("root"), null);
+  } finally {
+    server.kill();
+  }
+});
+
+test("a Codex wait timeout names every pending id and explains how to resume a yielded Code Mode cell", async () => {
+  const { workspace } = setUp({ candidates: [pi], behaviour: { pi: "hang" } });
+  const { server, send, answer } = mcpServer();
+  const ids = [];
+  try {
+    send({ id: 1, method: "initialize", params: { clientInfo: { name: "codex-mcp-client" } } });
+    const _meta = { threadId: "root" };
+    for (const id of [2, 3]) {
+      send({ id, method: "tools/call", params: { name: "delegate", _meta, arguments: { task: "x", workspace } } });
+      ids.push((await answer(id)).result.structuredContent.job_id);
+    }
+    send({ id: 4, method: "tools/call", params: { name: "delegate_wait", _meta, arguments: { job_ids: ids, wait_seconds: 0 } } });
+    const { next } = (await answer(4)).result.structuredContent;
+    assert.ok(next.includes(JSON.stringify(ids)));
+    assert.match(next, /yield_time_ms 60000.*resume.*wait/);
+    const { reason } = codexStop("root");
+    assert.match(reason, /delegate_wait/);
+    for (const id of ids) assert.ok(reason.includes(id));
+  } finally {
+    server.kill();
+    await Promise.all(ids.map((id) => jobs.cancel(id)));
+  }
+});
+
+test("an idempotency key whose job is not published yet is never taken over while its owner lives", async () => {
+  const { workspace } = setUp({ candidates: [pi] });
+  const first = await jobs.wait(jobs.start({ task: "x", workspace, client_request_id: "slow-start" }).id, 20);
+  const claims = join(dirname(jobs.root()), "requests");
+  const claimFile = join(claims, readdirSync(claims)[0]);
+  const claim = JSON.parse(readFileSync(claimFile, "utf8"));
+  assert.equal(claim.owner_pid, process.pid);
+  // As if the first call had claimed the key and not yet saved its job: its folder does not exist.
+  rmSync(join(jobs.root(), first.id), { recursive: true, force: true });
+
+  assert.throws(() => jobs.start({ task: "x", workspace, client_request_id: "slow-start" }), /still starting its job/);
+  assert.ok(existsSync(claimFile), "the live owner's claim is kept");
+
+  const gone = spawn(process.execPath, ["-e", ""]);
+  await new Promise((resolve) => gone.on("exit", resolve));
+  writeFileSync(claimFile, JSON.stringify({ ...claim, owner_pid: gone.pid }));
+  const retried = jobs.start({ task: "x", workspace, client_request_id: "slow-start" });
+  assert.notEqual(retried.id, first.id, "a claim whose owner exited without publishing is given up");
+  await jobs.wait(retried.id, 20);
+});
+
+test("two processes that find the same abandoned idempotency claim start one job between them", async () => {
+  const { workspace } = setUp({ candidates: [pi] });
+  const first = await jobs.wait(jobs.start({ task: "x", workspace, client_request_id: "abandoned" }).id, 20);
+  const claims = join(dirname(jobs.root()), "requests");
+  const claimFile = join(claims, readdirSync(claims)[0]);
+  const claim = JSON.parse(readFileSync(claimFile, "utf8"));
+  rmSync(join(jobs.root(), first.id), { recursive: true, force: true });
+  const gone = spawn(process.execPath, ["-e", ""]);
+  await new Promise((resolve) => gone.on("exit", resolve));
+  writeFileSync(claimFile, JSON.stringify({ ...claim, owner_pid: gone.pid }));
+
+  const library = pathToFileURL(join(here, "..", "scripts", "lib", "jobs.mjs")).href;
+  const retry = `const jobs = await import(${JSON.stringify(library)});
+    try { const job = jobs.start(${JSON.stringify({ task: "x", workspace, client_request_id: "abandoned" })}); console.log(job.id, job.reused ? "reused" : "started"); }
+    catch (error) { console.log("none", error.message); }`;
+  const answers = await Promise.all([0, 1, 2].map(() => new Promise((resolve) => {
+    let said = "";
+    const child = spawn(process.execPath, ["--input-type=module", "-e", retry], { stdio: ["ignore", "pipe", "inherit"] });
+    child.stdout.on("data", (chunk) => (said += chunk));
+    child.on("close", () => resolve(said.trim()));
+  })));
+  const started = answers.filter((said) => said.endsWith("started"));
+  assert.equal(started.length, 1, answers.join(" | "));
+  for (const said of answers) if (!started.includes(said)) assert.match(said, /reused$|still starting its job/);
+  const job = await jobs.wait(started[0].split(" ")[0], 20);
+  assert.equal(jobs.start({ task: "x", workspace, client_request_id: "abandoned" }).id, job.id, "the key then names the job that started");
+});
+
+test("delegate_status shows this session's jobs, and another session's only when asked", async () => {
+  const { workspace } = setUp({ candidates: [pi] });
+  const theirs = await jobs.wait(jobs.start({ task: "another project", workspace, session: "another-session" }).id, 20);
+  const { server, send, answer } = mcpServer();
+  try {
+    send({ id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", clientInfo: { name: "codex-mcp-client" } } });
+    send({ id: 2, method: "tools/call", params: { name: "delegate", arguments: { task: "mine", workspace, wait_seconds: 20 } } });
+    const mine = (await answer(2)).result.structuredContent;
+    send({ id: 3, method: "tools/call", params: { name: "delegate_status", arguments: {} } });
+    const own = (await answer(3)).result.structuredContent;
+    assert.deepEqual(own.jobs.map((j) => j.job_id), [mine.job_id]);
+    assert.equal(own.other_sessions_jobs, 1);
+    send({ id: 4, method: "tools/call", params: { name: "delegate_status", arguments: { all: true } } });
+    const all = (await answer(4)).result.structuredContent;
+    assert.deepEqual(all.jobs.map((j) => j.job_id).sort(), [mine.job_id, theirs.id].sort());
+    assert.equal(all.other_sessions_jobs, undefined);
+  } finally {
+    server.stdin.end();
+    server.kill();
+  }
+});
+
+test("a lease on another pool than the dispatch is given back and the candidate skipped; the claim names the place", async () => {
+  const { workspace, calls } = setUp({ candidates: [{ ...pi, runtime: { name: "pi", where: "wsl", distro: "Ubuntu" } }], dispatchPool: "local:8800" });
+  const job = await jobs.wait(jobs.start({ task: "x", workspace }).id, 20);
+
+  const claim = calls().find((c) => c.tool === "claim_capacity").arguments;
+  assert.equal(claim.where, "wsl");
+  assert.equal(claim.distro, "Ubuntu");
+  assert.equal(job.status, "failed");
+  assert.match(job.skipped[0].reason, /leased pool openrouter:free for a dispatch on pool local:8800/);
+  assert.equal(released(calls).outcome, "cancelled");
+});
+
+test("an Antigravity report cut to fit keeps its answer and stays within 8 KB, a large modify change included", () => {
+  const files = Array.from({ length: 120 }, (_, i) => ({ status: "M", path: "src/file" + i + ".cs" }));
+  const job = { job_id: "j1", status: "completed", answer: "the answer", counters: {}, logs: { events: "/x" },
+    worktree: { path: "/w", branch: "b", review: "git diff", discard: "git worktree remove", files, commits: files.map((f) => f.path), diff_stat: files.map((f) => " " + f.path + " | 3 +++").join("\n") } };
+  for (const result of [job, { ended: [job, { ...job, job_id: "j2", worktree: undefined, answer: "b".repeat(12000) }], running: [] }]) {
+    const fitted = report.fitLimit(result, 8000);
+    assert.ok(Buffer.byteLength(JSON.stringify(fitted), "utf8") <= 8000);
+    const reports = fitted.ended || [fitted];
+    assert.equal(reports[0].answer, "the answer", "a short answer is never cut for the sake of the change list");
+    assert.equal(reports[0].worktree.review, "git diff");
+    if (fitted.ended) assert.ok(reports[1].answer.length > 1000 && reports[1].answer_truncated, "each ended job keeps a share of its answer");
+  }
+});
+
+test("Antigravity text written before a tool call is not taken as the final answer", async () => {
+  const { readerFor } = await import("../scripts/lib/agents.mjs");
+  const reader = readerFor("antigravity", "j1");
+  reader.feed({ event: "step_update", step_update: { step_index: 1, step_type: "agent_response", state: "DONE", text_delta: "Let me read the file first." } });
+  reader.feed({ event: "step_update", step_update: { step_index: 2, step_type: "tool", state: "DONE", tool_info: { name: "read_file", parameters: { Path: "a.txt" }, output: "x" } } });
+  reader.feed({ event: "result", result: { status: "SUCCESS", response: "" } });
+  assert.equal(reader.outcome(), "failed");
+  assert.match(reader.incomplete(), /without a final answer/);
 });

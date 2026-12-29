@@ -142,10 +142,22 @@ namespace AIMeter
         public bool CreditsAvailable;
         /// <summary>
         /// How the account behind these windows is signed in, from a reading that also states paid usage beyond the
-        /// plan: "plan" for Claude's usage endpoint, "chatgpt" or "apikey" for Codex's account/read; null when the
-        /// reading does not say (logs, the Claude app's cache). Plan delegation needs it (Candidates.PlanRoom).
+        /// plan: "plan" for Claude's usage endpoint, "chatgpt" or "apikey" for Codex's account/read, "google_ai" for a
+        /// consumer Google AI plan behind Antigravity CLI's Google OAuth sign-in (AntigravityProvider.SignInOf); null
+        /// when the reading does not say (logs, the Claude app's cache). Plan delegation needs it (Candidates.PlanRoom).
         /// </summary>
         public string SignIn;
+        /// <summary>
+        /// The opaque key of the account the sign-in behind these windows belongs to; null when that is not known. A task
+        /// may draw on the plan only where its agent is signed in to the same one (RuntimeAccess.PlanAccount): AI Meter
+        /// can read one account on Windows while the agent in WSL uses another.
+        /// </summary>
+        public string PlanAccount;
+        /// <summary>
+        /// Every window belongs to an independent quota group named by its Suffix (Antigravity's "Gemini" and
+        /// "Claude + GPT"): a model draws only on its own group's windows, and Short says nothing about which group.
+        /// </summary>
+        public bool QuotaGroups;
         /// <summary>Today's, this week's and this month's spending in the active language.</summary>
         public Func<string> SpendNote;
         /// <summary>Today's models used through this service, as reported by OpenCode, Pi, Kilo and Hermes.</summary>
@@ -153,7 +165,7 @@ namespace AIMeter
         /// <summary>Copy usage with additional windows, preserving the original provider response.</summary>
         public Usage With(IEnumerable<UsageWindow> extra)
         {
-            var u = new Usage { Source = Source, At = At, Identity = Identity, Breakdown = Breakdown, CreditsNote = CreditsNote, ExtraActive = ExtraActive, CreditsAvailable = CreditsAvailable, SignIn = SignIn, SpendNote = SpendNote, TodayModels = TodayModels };
+            var u = new Usage { Source = Source, At = At, Identity = Identity, Breakdown = Breakdown, CreditsNote = CreditsNote, ExtraActive = ExtraActive, CreditsAvailable = CreditsAvailable, SignIn = SignIn, PlanAccount = PlanAccount, QuotaGroups = QuotaGroups, SpendNote = SpendNote, TodayModels = TodayModels };
             u.Windows.AddRange(Windows);
             u.Windows.AddRange(extra);
             return u;
@@ -180,7 +192,7 @@ namespace AIMeter
         /// <summary>Return the same data marked as cached.</summary>
         public Usage AsCache()
         {
-            return new Usage { Windows = Windows, Idle = Idle, Source = "cache", At = At, Identity = Identity, Breakdown = Breakdown, CreditsNote = CreditsNote, ExtraActive = ExtraActive, CreditsAvailable = CreditsAvailable, SignIn = SignIn, SpendNote = SpendNote, TodayModels = TodayModels };
+            return new Usage { Windows = Windows, Idle = Idle, Source = "cache", At = At, Identity = Identity, Breakdown = Breakdown, CreditsNote = CreditsNote, ExtraActive = ExtraActive, CreditsAvailable = CreditsAvailable, SignIn = SignIn, PlanAccount = PlanAccount, QuotaGroups = QuotaGroups, SpendNote = SpendNote, TodayModels = TodayModels };
         }
     }
 
@@ -221,6 +233,8 @@ namespace AIMeter
         /// </summary>
         public string Fix;
         public List<LocalModel> Models;   // Loaded models, for local providers only.
+        /// <summary>For the local provider: what its servers serve now or start on demand, by the port a client calls; null otherwise.</summary>
+        public List<LocalOffer> LocalOffers;
         public long GpuUsed, GpuTotal;    // GPU memory in bytes of the card shown, for local providers only.
         public long GpuModels;            // The models' part of GpuUsed, on that card alone.
         public long RamUsed, RamTotal;    // System memory of this PC in bytes, for local providers only.
@@ -326,6 +340,20 @@ namespace AIMeter
         /// it cannot be estimated, and for a server that keeps more than one copy of the weights in memory.
         /// </summary>
         public long OnDisk { get { return PlacementKnown ? Math.Max(0, FileSize - Vram - Ram) : 0; } }
+    }
+
+    /// <summary>
+    /// A model a local server answers for on a loopback port: one it holds, or one llama-swap starts on the first request.
+    /// Text is false when the server states the model gives something else (images, speech), null when it does not say.
+    /// </summary>
+    internal sealed class LocalOffer
+    {
+        public int Port;
+        public string Where;     // "Windows" or "WSL", as LocalModel.Where.
+        public string Server;    // "llama-swap", "Ollama"…
+        public string Model;
+        public bool? Text;
+        public long Context;     // Tokens; zero means unknown.
     }
 
     internal sealed class Snapshot

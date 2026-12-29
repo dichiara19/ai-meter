@@ -9,6 +9,17 @@ Two new services, the order of services in your hands, and OpenCode Go in every 
 ### Settings
 - **Order of services.** Sort the services by name, by most or least used, or in your own order, dragged in Settings → Services. The panel, the desktop widget, the pill, the tooltips and Settings all follow it. A search box above the list finds a service as you type. By [@Murzinio](https://github.com/Murzinio) (#166).
 
+### Delegation plugin 0.4.0
+- **No more polling.** While a delegated job runs, its report says what the coordinator should do (`next`). It also gives a command that ends when the job does (`wait_command`). Claude Code and Antigravity CLI run that command in the background and are woken when the job ends. Codex calls the new `delegate_wait` once it has nothing else to do. Every answer lists the jobs that ended and whose report has not been read yet. Hooks for Claude Code, and an optional one for Codex, keep the coordinator from finishing with a report unread.
+- **Local models first.** A model that a server on this PC offers, and that Pi is configured to call there, is now a candidate, before free models. Models a llama-swap server starts on demand count too. The order is local, free, a plan whose room is about to be lost at a reset, then other plans; plans still need your consent. Until now a plan about to reset came before free models.
+- **Antigravity CLI**, as a coordinator and as an agent that takes tasks in WSL, on your Google account's quotas (a Google AI plan or the free tier) and never on AI credits. Turn it on in **Settings → MCP → Subscription plans**.
+- **The room of every plan, always.** `delegate_candidates` shows how much is left of each subscription plan, the share you keep for yourself and when it resets, also when you did not ask for plans. A job that finds no free model names the plan that could take it. Using a plan still needs your consent.
+- **Reasoning effort.** `delegate` takes an `effort`, from `minimal` to `max`. Each candidate lists the ones its model takes, and any other is refused instead of being ignored.
+- **What each task used.** The report says what the task drew on (`billing`) and how much room was left before and after it: the plan's windows, or the free requests or Neurons of the day where the service reports a count.
+- **Safe retries.** `delegate` takes a `client_request_id`. Calling again with the same key returns the job already started instead of starting a second one.
+- **Your yes is to one plan, on one account.** `allow_plan` now names the plan you agreed to, and a task never moves to another plan by itself. A plan is offered only where its agent is signed in to the account whose limits AI Meter reads: with two accounts, one on Windows and one in WSL, it is left out and the reason is given.
+- **Each session sees its own jobs.** `delegate_status` lists the current session's jobs and says how many others there are; `all` shows them too.
+
 ### Fixes
 - **OpenCode Go in every language.** Its description, sign-in texts and quota names were in English in Italian, Spanish, French, German and Portuguese.
 

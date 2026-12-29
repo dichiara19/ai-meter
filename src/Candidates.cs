@@ -50,7 +50,7 @@ namespace AIMeter
                 // Sorted so that the agent whose reason is reported does not depend on the scan's order.
                 // The managed copy on Windows serves a coordinator on Windows only (ADR 0004 decision 4); the copy
                 // inside WSL serves both (ADR 0005 decision 2).
-                var access = runtimes.Access.Where(a => a.Service == p.Id && !(a.Managed && a.Where == "windows" && req.From == "wsl")).OrderBy(a => a.Runtime, StringComparer.Ordinal)
+                var access = runtimes.Access.Where(a => a.Service == p.Id && !a.Local && !(a.Managed && a.Where == "windows" && req.From == "wsl")).OrderBy(a => a.Runtime, StringComparer.Ordinal)
                     .ThenBy(a => a.Where, StringComparer.Ordinal).ThenBy(a => a.Distro, StringComparer.Ordinal).ThenBy(a => a.Managed ? 1 : 0).ToList();
                 foreach (var m in p.Catalogue.Models)
                 {
@@ -80,7 +80,9 @@ namespace AIMeter
                     result.Exclude(p.Id, m.Id, reason, reason == room.Blocking ? room.Until : null);
                 }
             }
+            SelectLocal(snap, runtimes, req, now, leases, result);
             SelectPlans(snap, runtimes, req, now, leases, result);
+            result.Plans = PlanStates(snap, runtimes, req, now, leases);
             result.Chosen = Ordered(result.Chosen, req, leases, now);
             result.BestEffort = Ordered(result.BestEffort, req, leases, now);
             return result;
@@ -120,8 +122,10 @@ namespace AIMeter
 
         /// <summary>
         /// The order of candidates (docs/MCP.md, "Order"), most suitable first. Every candidate's pool can start a task.
-        /// Free candidates come before plan ones, except a plan whose room is about to be lost (PlanTier, ADR 0003);
-        /// plan candidates keep their plan's own model order. Then, by the first key that differs:
+        /// Local models come first, as they cost nothing and draw on no one's quota, unless the user avoids the model:
+        /// it then stands among the free ones. Free candidates come before plan ones, and a plan whose room is about to be
+        /// lost before other plans (PlanTier, ADR 0007); plan candidates keep their plan's own model order. Then, by the first key
+        /// that differs:
         /// 1. the user's preference (Settings.DelegationModels): preferred, then the others, then avoided;
         /// 2. room: pools with at least LowRoomShare left, or with unknown room, before pools with less;
         /// 3. the model's track record on this PC (LeaseBook.Record), highest score first; an untried model scores 0;
@@ -139,7 +143,7 @@ namespace AIMeter
         private static List<Candidate> Ordered(List<Candidate> candidates, Requirements req, LeaseBook leases, DateTime now)
         {
             foreach (var c in candidates) c.Rank = RankOf(c, req, leases, now);
-            return candidates.OrderBy(c => PlanTier(c, now)).ThenBy(c => c.Plan == null ? 0 : c.Plan.ModelOrder)
+            return candidates.OrderBy(c => c.Local != null && c.Rank.Preference != Avoided ? 0 : 1).ThenBy(c => PlanTier(c, now)).ThenBy(c => c.Plan == null ? 0 : c.Plan.ModelOrder)
                 .ThenBy(c => c.Rank.Preference == "preferred" ? 0 : c.Rank.Preference == "avoided" ? 2 : 1)
                 .ThenBy(c => c.Rank.LowRoom ? 1 : 0)
                 .ThenByDescending(c => c.Rank.Record.Score)
@@ -268,6 +272,8 @@ namespace AIMeter
                 var tightest = known.OrderBy(r => r.Remaining.Value / r.Limit.Value).First();
                 room.Ratio = Math.Max(0, tightest.Remaining.Value / tightest.Limit.Value);
                 room.BindingMetric = tightest.Metric;
+                room.Remaining = tightest.Remaining;
+                room.Limit = tightest.Limit;
             }
             if (leases != null && pool != null) ApplyLeases(room, leases, pool, now);
             return room;
@@ -530,6 +536,7 @@ namespace AIMeter
                 if (lastScan != null && lastScanInputs == inputs && DateTime.UtcNow - lastScanAt < ScanReuse) return lastScan;
             }
             var scan = Scan(Probe.Home, places, Kinds, findKeys, managedBesideOwn);
+            scan.WslReachesWindows = MirroredNetworking(Probe.Home);
             lock (ScanLock)
             {
                 lastScan = scan;
@@ -585,14 +592,19 @@ namespace AIMeter
                     scan.Found.Add(new RuntimePlace { Runtime = kind.Id, Where = where, Distro = h.Distro });
                 }
             // A plan agent uses its own sign-in, not a key, so it does not depend on key discovery. Whether it is signed in
-            // to the plan is checked against the plan's readings (PlanRoom) and by the plugin before it starts the agent.
+            // to the plan AI Meter reads is checked against the plan's readings (PlanRoomOf), and how it is signed in by
+            // the plugin before it starts the agent.
             foreach (var f in found.Where(x => x.Item1.Plan != null))
             {
                 var access = PlanAccess(f.Item1.Plan.Service, f.Item1.Id, f.Item2.Distro != null ? "wsl" : "windows", f.Item2.Distro);
                 Locate(access, f.Item1, f.Item2, f.Item3, dirs[f.Item2]);
+                access.PlanOverageOn = f.Item1.Plan.OverageOn(f.Item2.Home);
+                access.PlanAccount = PlanAccountIn(access.Service, f.Item2.Home);
                 scan.Access.Add(access);
             }
             scan.KeyDiscoveryOff = !findKeys;
+            // The agent's own configuration holds its keys too, so it is read only with key discovery on.
+            foreach (var f in found.Where(x => findKeys && x.Item1.LocalModels != null)) AddLocal(scan, f.Item1, f.Item2, f.Item3, dirs[f.Item2]);
             foreach (var d in Definitions.All.Where(x => findKeys && x.UsesKey))
                 foreach (var f in found)
                 {
@@ -776,6 +788,10 @@ namespace AIMeter
         public string Home;
         /// <summary>The agent draws on a subscription plan through its own sign-in, not on a key (ADR 0003).</summary>
         public bool Plan;
+        /// <summary>For a plan agent: its own settings let the user's sessions pay past the plan's limits (AgentPlan.OverageOn).</summary>
+        public bool PlanOverageOn;
+        /// <summary>For a plan agent: the opaque key of the account it is signed in to, to compare with a reading's (Usage.PlanAccount); null when not known.</summary>
+        public string PlanAccount;
         /// <summary>
         /// The agent is a copy AI Meter keeps (ADR 0004, ADR 0005), not an installation of the user's. ConfigFolder is
         /// its own configuration folder as the agent sees it (a Linux path inside WSL); ConfigFolderFromWindows is the
@@ -785,6 +801,11 @@ namespace AIMeter
         public string ConfigFolder, ConfigFolderFromWindows;
         /// <summary>For the managed copy on Windows: the shells it is bound to besides its PowerShell tool (ManagedPi.Copy.BoundShells).</summary>
         public string[] Shells = new string[0];
+        /// <summary>
+        /// A provider of the agent's own configuration that points at this PC's loopback address (Candidates.AddLocal):
+        /// Service and Provider are its id there, and ModelsFile is that configuration. No key is involved.
+        /// </summary>
+        public bool Local;
     }
 
     /// <summary>
@@ -819,6 +840,8 @@ namespace AIMeter
         public readonly List<RuntimeAccess> Access = new List<RuntimeAccess>();
         public readonly List<UnsupportedRuntime> Unsupported = new List<UnsupportedRuntime>();
         public bool KeyDiscoveryOff;
+        /// <summary>WSL shares Windows' loopback address (mirrored networking), so an agent in WSL reaches a server on Windows.</summary>
+        public bool WslReachesWindows;
     }
 
     /// <summary>A pool's room now (see Candidates.Room).</summary>
@@ -828,6 +851,8 @@ namespace AIMeter
         public DateTime? Until;
         public int MaxNewJobs, Leased;
         public double? Ratio;
+        /// <summary>The binding limit in its own unit, such as requests per day; null when unknown, and for a plan, whose windows are shares.</summary>
+        public double? Remaining, Limit;
         /// <summary>A free tier's budget, when the pool has one.</summary>
         public Budget Budget;
         public bool CanStart { get { return Blocking == null && MaxNewJobs > 0; } }
@@ -847,6 +872,8 @@ namespace AIMeter
         public Rank Rank;
         /// <summary>For a candidate on a subscription plan: its windows, reserve and model order; null for free models.</summary>
         public PlanRoom Plan;
+        /// <summary>For a model on a server on this PC (Candidates.SelectLocal): what the server offers; null otherwise.</summary>
+        public LocalOffer Local;
     }
 
     /// <summary>The values a candidate is ordered by (Candidates.Ordered), which list_candidates reports as its rank.</summary>
@@ -864,8 +891,8 @@ namespace AIMeter
     }
 
     /// <summary>
-    /// The ordered candidates, the best-effort ones when asked for (or how many there would be), and the excluded
-    /// models, grouped by service, reason and time.
+    /// The ordered candidates, the best-effort ones when asked for (or how many there would be), the excluded models,
+    /// grouped by service, reason and time, and how every subscription plan stands, asked for or not.
     /// </summary>
     internal sealed class Selection
     {
@@ -873,6 +900,7 @@ namespace AIMeter
         public List<Candidate> BestEffort = new List<Candidate>();
         public int BestEffortAvailable;
         public readonly List<Exclusion> Excluded = new List<Exclusion>();
+        public List<PlanState> Plans = new List<PlanState>();
 
         public void Exclude(string service, string model, string reason, DateTime? until)
         {

@@ -12,7 +12,8 @@ namespace AIMeter
     /// <summary>
     /// ChatGPT / Codex: active threads from local logs, ChatGPT app presence and live limits obtained
     /// through the installed codex app-server. Codex handles its own authentication;
-    /// this provider never reads or renews tokens. Fall back to the latest logged limits when unavailable.
+    /// this provider never uses or renews its tokens, and reads from its sign-in file only which account it is for
+    /// (AccountIn). Fall back to the latest logged limits when unavailable.
     /// </summary>
     internal sealed class CodexProvider : Provider
     {
@@ -123,7 +124,7 @@ namespace AIMeter
         private Usage FetchLive(string exe, out string plan)
         {
             plan = null;
-            if (!File.Exists(Path.Combine(Probe.Home, @".codex\auth.json"))) return null;
+            if (!File.Exists(Path.Combine(Probe.Home, SignInFile))) return null;
 
             Process proc = null;
             try
@@ -153,6 +154,8 @@ namespace AIMeter
                 // Only the sign-in method is kept: "chatgpt" for a plan, "apiKey" for billed API usage (plan delegation).
                 string signIn = Json.Str(account, "type");
                 if (usage != null && signIn != null) usage.SignIn = signIn.ToLowerInvariant();
+                // The user as the app-server names them, not as the file does: with another CODEX_HOME they may differ.
+                if (usage != null) usage.PlanAccount = AccountOf(Json.ParseFile(Path.Combine(Probe.Home, SignInFile)), Json.Str(account, "email"));
                 return usage;
             }
             catch (System.ComponentModel.Win32Exception) { return null; }
@@ -167,6 +170,22 @@ namespace AIMeter
                     proc.Dispose();
                 }
             }
+        }
+
+        private const string SignInFile = @".codex\auth.json";
+
+        /// <summary>The account Codex is signed in to under a home folder (Usage.PlanAccount); null when it is not on a ChatGPT sign-in, or does not say which.</summary>
+        internal static string AccountIn(string home)
+        {
+            var auth = Json.ParseFile(Path.Combine(home, SignInFile));
+            return AccountOf(auth, Json.Str(DefinedProvider.JwtClaims(Json.Str(Json.Obj(auth, "tokens"), "id_token")), "email"));
+        }
+
+        /// <summary>The key of a workspace and a user in it, since each user of a workspace has limits of their own.</summary>
+        private static string AccountOf(Dictionary<string, object> auth, string email)
+        {
+            string workspace = Json.Str(Json.Obj(auth, "tokens"), "account_id");
+            return string.IsNullOrEmpty(workspace) || string.IsNullOrEmpty(email) ? null : HistoryStore.Hash(workspace + "|" + email.ToLowerInvariant());
         }
 
         /// <summary>Read JSON lines until the matching response arrives, skipping notifications without an ID.</summary>

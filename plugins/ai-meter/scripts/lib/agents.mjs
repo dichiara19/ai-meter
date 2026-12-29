@@ -69,7 +69,7 @@ class Reader {
 }
 
 /** A plan agent's error that means a usage or rate limit was reached. */
-const LIMIT = /\b429\b|usage limit|rate limit|limit reached|too many requests/i;
+const LIMIT = /\b429\b|usage limit|rate limit|limit reached|too many requests|resource_exhausted|quota/i;
 
 /**
  * Claude Code 2.x with --output-format stream-json --verbose: a system init event, assistant and user messages (tool
@@ -325,7 +325,114 @@ class OpenCodeReader extends Reader {
   }
 }
 
-const READERS = { pi: PiReader, opencode: OpenCodeReader, claude: ClaudeReader, codex: CodexReader };
+/**
+ * Antigravity CLI 1.x with --output-format stream-json: an init event, step_update events (user_input, agent_response,
+ * tool, checkpoint), and a final result event with status, response and cumulative usage. Verified live on 2026-12-21
+ * (agy 1.6.1 in WSL on a Google AI plan, tests/fixtures/antigravity-plan.jsonl).
+ */
+class AntigravityReader extends Reader {
+  constructor(folderName) {
+    super(folderName);
+    this.responseSteps = new Set();
+    this.answerStep = null;
+    this.stepText = "";
+    this.result = null;
+    this.calls = 0;
+  }
+
+  feed(event) {
+    if (event.event === "step_update") return this.step(event.step_update || {});
+    if (event.event !== "result") return;
+    const result = event.result || {};
+    this.result = result;
+    const usage = result.usage;
+    if (usage) {
+      this.usageSeen = true;
+      // thinking_tokens is already included in output_tokens (input_tokens + output_tokens == total_tokens).
+      this.inputTokens = (usage.input_tokens || 0) + (usage.cache_read_tokens || 0);
+      this.outputTokens = usage.output_tokens || 0;
+    }
+    if (typeof result.response === "string" && result.response.trim()) this.answer = result.response.trimEnd();
+    if (result.status && result.status !== "SUCCESS" && result.status !== "CANCELED" && result.status !== "INTERRUPTED") {
+      this.fail(String(result.error || result.status || "error"));
+    }
+  }
+
+  step(step) {
+    if (step.step_type === "agent_response") {
+      if (step.step_index !== undefined) {
+        this.responseSteps.add(step.step_index);
+        this.requests = this.responseSteps.size;
+      }
+      if (typeof step.text_delta === "string" && step.text_delta) {
+        if (step.step_index !== this.answerStep) {
+          this.answerStep = step.step_index;
+          this.stepText = "";
+        }
+        this.stepText += step.text_delta;
+        if (this.stepText.trim()) this.answer = this.stepText.trimEnd();
+      }
+      return;
+    }
+    if (step.step_type !== "tool") return;
+    // Text written before a tool call is progress, not the answer: only text after the last tool call, or the result's
+    // own response, can be the final answer.
+    this.answer = "";
+    this.answerStep = null;
+    this.stepText = "";
+    const info = step.tool_info || {};
+    const id = step.step_index !== undefined ? String(step.step_index) : "step-" + ++this.calls;
+    const { tool, args } = antigravityTool(info.name || step.tool_name, info.parameters);
+    this.activity.begin(id, tool, args);
+    if (step.state !== "DONE") return;
+    const rawOutput = info.error?.message || info.output;
+    const exitCode = tool === "shell" ? antigravityExitCode(rawOutput) : null;
+    const failed = Boolean(info.error) || (exitCode !== null && exitCode !== 0);
+    this.activity.end(id, { failed, output: rawOutput, ...(exitCode === null ? {} : { exitCode }) });
+  }
+
+  fail(message) {
+    super.fail(message);
+    if (!/\b429\b/.test(message) && LIMIT.test(message)) this.rateLimited++;
+  }
+
+  outcome() {
+    if (this.result?.status === "CANCELED" || this.result?.status === "INTERRUPTED") return "cancelled";
+    return this.result && this.result.status === "SUCCESS" && !this.incomplete() ? "completed" : "failed";
+  }
+
+  incomplete() {
+    if (!this.result) return "Antigravity CLI exited without its result event.";
+    if (this.result.status !== "SUCCESS") return null;   // The error or cancellation says why.
+    if (!this.answer) return "Antigravity CLI ended without a final answer.";
+    return null;
+  }
+}
+
+/** Normalise Antigravity CLI's tool names and PascalCase parameter names for Activity. */
+function antigravityTool(rawName, parameters) {
+  const name = String(rawName || "unknown").toLowerCase();
+  const p = parameters && typeof parameters === "object" ? parameters : {};
+  if (name === "run_command") return { tool: "shell", args: { command: p.CommandLine ?? p.command } };
+  if (name === "write_file" || name === "write_to_file") return { tool: "write", args: { path: p.Path ?? p.TargetFile ?? p.path } };
+  if (name === "edit_file" || name === "replace_file_content" || name === "multi_replace_file_content" || name === "sed_file") {
+    return { tool: "edit", args: { path: p.Path ?? p.TargetFile ?? p.path } };
+  }
+  if (name === "read_file" || name === "view_file") return { tool: "read", args: { path: p.Path ?? p.AbsolutePath ?? p.path } };
+  if (name === "grep_search") return { tool: "grep", args: { pattern: p.Query ?? p.Pattern ?? p.query, path: p.SearchPath ?? p.path } };
+  if (name === "find_by_name") return { tool: "find", args: { pattern: p.Pattern ?? p.pattern, path: p.SearchDirectory ?? p.path } };
+  if (name === "list_dir") return { tool: "list_dir", args: { path: p.DirectoryPath ?? p.path } };
+  if (name === "call_mcp_tool") return { tool: "mcp:" + (p.ServerName || "unknown") + "." + (p.ToolName || "unknown"), args: p.Arguments };
+  return { tool: name, args: p };
+}
+
+function antigravityExitCode(text) {
+  if (typeof text !== "string") return null;
+  const match = /(?:Command exited with code|exit status)\s+(\d+)/i.exec(text);
+  return match ? Number(match[1]) : null;
+}
+
+const READERS = { pi: PiReader, opencode: OpenCodeReader, claude: ClaudeReader, codex: CodexReader, antigravity: AntigravityReader };
 
 /**
  * Whether the plugin can read a runtime's events. AI Meter's agent table is data and can grow (or be overridden in

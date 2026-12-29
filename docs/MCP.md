@@ -93,12 +93,12 @@ AI app ──stdio──▶ powershell.exe -File mcp.ps1 ──named pipe──�
 
 | Tool | Returns |
 |---|---|
-| `get_limits` | Each service's limits: percentage used and remaining, reset time, forecast run-out time, pace per hour, money limits |
+| `get_limits` | Each service's limits: percentage used and remaining, reset time, forecast run-out time, pace per hour, money limits, and the room of free pools whose service reports a count |
 | `list_sessions` | Running sessions of AI apps and coding agents: agent, status, model, provider; `busy_only` keeps only working ones |
 | `list_free_models` | Free models with id, context window, output limit, tool and reasoning support, last free day, how the price is known (`free`) and their limits (`limits`, see below); filters `tools`, `min_context`, `min_output_tokens` and `include_unconfirmed` |
 | `get_spend` | Today's models per service with cost, tokens and replies, and money limits such as budgets and credits; counts such as requests or tokens are left to `get_limits` |
 | `list_local_models` | Models loaded by Ollama, LM Studio, llama.cpp and other local servers |
-| `list_candidates` | Where a task can run now for free: free models that meet its needs, that a coding agent on this PC (Pi or OpenCode, on Windows or in any running WSL distribution) can call with its own key, and whose limits have room, most suitable first with the reason for each place; each pool's room; why every other model is left out; which agents were found but cannot be used; and, when asked, best-effort candidates built on the agents' own model lists, free-tier candidates (Cloudflare Workers AI) and Claude Code or Codex on the user's subscription plans. Also names the optional [managed copies of Pi](#managed-pi), and says whether WSL runs and Git for Windows is found. See below |
+| `list_candidates` | Where a task can run now for free: free models that meet its needs, that a coding agent on this PC (Pi or OpenCode, on Windows or in any running WSL distribution) can call with its own key, and whose limits have room, most suitable first with the reason for each place; each pool's room; why every other model is left out; how much room every subscription plan has; which agents were found but cannot be used; and, when asked, best-effort candidates built on the agents' own model lists, free-tier candidates (Cloudflare Workers AI) and Claude Code, Codex or Antigravity CLI on the user's subscription plans. Also names the optional [managed copies of Pi](#managed-pi), and says whether WSL runs and Git for Windows is found. See below |
 | `describe_dispatch` | How to start a candidate: program, argument list and environment for a verified agent and place. The task goes on stdin, never in the arguments. See below |
 | `claim_capacity`, `renew_capacity`, `release_capacity` | Cooperative capacity leases on a candidate's pool, with the budget of a free tier. These are the only tools that change anything: AI Meter's own lease book. See below |
 | `suggest_service` | Services ordered by the room left in their tightest limit, with their number of free models |
@@ -108,6 +108,8 @@ AI app ──stdio──▶ powershell.exe -File mcp.ps1 ──named pipe──�
 - `list_local_models` and `suggest_service` have no service filter.
 
 In `get_limits`, a model's own limit (such as `Week Fable`) sits inside the plan's limit of the same length (`Week`). `remaining_percent` is the room that can actually be used, so when the plan's limit has less room it is that one, and `used_percent` and `remaining_percent` do not add up to 100. The limit then carries `capped_by` with the name of the limit that decided.
+
+A limit that is a plan's 5-hour or weekly window also has `window`, `5h` or `7d`, and, when it covers only some models, `models` (such as `Gemini` or `Opus`). These are the names a plan candidate's `windows` use, so the same window can be found again after a task. `free_pools` lists the service's free pools with a known count, each with `pool`, `remaining_share`, `binding_limit`, `remaining` and `limit`; today OpenRouter's free requests and Cloudflare's free Neurons. A pool without a count is left out.
 
 `suggest_service` lists services with known room first. A service that offers free models but has no readable limit comes after them, with `remaining_percent: null` and `quota: "unknown"`. Its room is unknown, not 100%. A service whose reading is out of date is marked `stale` and ranked after fresh ones with the same room.
 
@@ -162,18 +164,18 @@ Each model from `list_free_models` says how its price is known and what limits a
 - `cost_policy`: `free_only` (default) admits only models whose list states a zero price. `free_or_unconfirmed` also admits models whose price the service does not state, such as NVIDIA and Gemini models;
 - `include_free_tier`: also admit free-tier models, which are priced but free within a daily allocation ([Free tiers](#free-tiers-cloudflare-workers-ai)). Off by default, whatever the `cost_policy`;
 - `from`: where the caller runs, `windows` or `wsl`. For the same model, an agent in that place comes first ([Order](#order));
-- `include_plan`: also admit Claude Code and Codex on the user's subscription plans, never pay-as-you-go ([Subscription plans](#subscription-plans)). Off by default, whatever the `cost_policy`;
+- `include_plan`: also admit Claude Code, Codex and Antigravity CLI on the user's subscription plans, never pay-as-you-go ([Subscription plans](#subscription-plans)). Off by default, whatever the `cost_policy`;
 - `coordinator`: the service the caller itself runs on (`claude`, `openai`…). A plan on that service is never offered;
 - `refresh` and `max_age_seconds`, as in the other tools.
 
 **A candidate is a model, a runtime and a credential.**
-- Delegation runs only the agents whose start has been verified for their place, listed in [agent definitions](#agent-definitions): today Pi in WSL, OpenCode in WSL and on Windows, and Claude Code and Codex on a plan in WSL ([Subscription plans](#subscription-plans)), and, if the user installed them, the [managed Pi](#managed-pi) on Windows and inside WSL. It uses whichever of these are set up; none is required. An agent counts when its folder exists and its program is installed (a folder can outlive its agent). AI Meter checks the usual install folders, those of Node version managers (nvm, fnm, asdf, Volta) included, on Windows and in every running WSL distribution, through the distribution's file share, without starting anything inside WSL. `runtimes.found` lists the agents found, with `distro` in WSL. Each managed Pi appears there as a runtime of its own, with `managed: true`, and `runtimes.managed` describes the places it can be installed in ([Managed Pi](#managed-pi)).
+- Delegation runs only the agents whose start has been verified for their place, listed in [agent definitions](#agent-definitions): today Pi in WSL, OpenCode in WSL and on Windows, Claude Code, Codex and Antigravity CLI on a plan in WSL ([Subscription plans](#subscription-plans)), and, if the user installed them, the [managed Pi](#managed-pi) on Windows and inside WSL. It uses whichever of these are set up; none is required. An agent counts when its folder exists and its program is installed (a folder can outlive its agent). AI Meter checks the usual install folders, those of Node version managers (nvm, fnm, asdf, Volta) included, on Windows and in every running WSL distribution, through the distribution's file share, without starting anything inside WSL. `runtimes.found` lists the agents found, with `distro` in WSL. Each managed Pi appears there as a runtime of its own, with `managed: true`, and `runtimes.managed` describes the places it can be installed in ([Managed Pi](#managed-pi)).
 - **`runtimes.unsupported`** lists the other agents found (by their folder or their program), so that a plugin can say "Gemini CLI is installed, but delegation does not support it yet". Each entry has `name`, `display_name`, `where`, `distro` in WSL, `reason` and `detail`, a sentence to show:
 
   | `reason` | Meaning |
   |---|---|
-  | `no_dispatch` | Delegation does not support this agent (Gemini CLI, Antigravity CLI, Cursor Agent, Crush, Hermes) |
-  | `place_not_verified` | It supports the agent, but not in this place (Pi, Claude Code and Codex on Windows) |
+  | `no_dispatch` | Delegation does not support this agent (Gemini CLI, Cursor Agent, Crush, Hermes) |
+  | `place_not_verified` | It supports the agent, but not in this place (Pi, Claude Code, Codex and Antigravity CLI on Windows) |
   | `program_not_found` | Its settings folder is here, but its program is not in the usual folders |
   | `not_set_up` | Its program is here, but it has no settings folder yet |
 
@@ -185,7 +187,7 @@ Each model from `list_free_models` says how its price is known and what limits a
 
 #### Order
 
-Every candidate's pool can start a task now; a pool that cannot is in `excluded`. Candidates on a subscription plan come after free ones, unless the plan's room is about to be lost ([Subscription plans](#subscription-plans)). Among free candidates, AI Meter puts the most suitable first, by the first of these keys that differs:
+Every candidate's pool can start a task now; a pool that cannot is in `excluded`. [Local models](#local-models) come first, as they cost nothing, unless the user marked the model *Avoided*: it then stands among the free ones. Candidates on a subscription plan come after free ones; a plan whose room is about to be lost comes before other plans ([Subscription plans](#subscription-plans)). Among free candidates, AI Meter puts the most suitable first, by the first of these keys that differs:
 
 1. **The user's preference.** Models marked *Preferred* in Settings › MCP › Model order come first, models marked *Avoided* last. An avoided model stays a candidate: it is used when nothing else starts, or when the coordinator pins it.
 2. **Room, in two bands.** Pools with at least 20% of their tightest limit left, or with unknown room, come before pools with less. Above that, room does not reorder models: a pool at 70% and one at 40% count the same.
@@ -216,9 +218,22 @@ The same snapshot, request, leases, preferences and known sizes give the same or
 }
 ```
 
+**`billing`** on every candidate says what a task costs and who pays: `local` (a server on this PC), `free` (a model the service lists at no price), `free_tier` (priced, free within a daily allocation) or `included_in_plan` (a subscription plan's room).
+
 `preference` is `preferred`, `neutral` or `avoided`; `room` is `enough` or `low`; `parameters_source` is `huggingface` or `model_id`, and `parameters` is null when unknown; `same_place` is present only with `from`. The context window and reply size are in `limits.per_request`.
 
-**`pools`** gives each pool once, with `max_new_jobs_now`, `remaining_share` and `binding_limit`. Models in one pool share it, so plan by pool, not by model.
+**`efforts`** on a candidate lists the reasoning efforts a task can ask of it, weakest first, out of `minimal`, `low`, `medium`, `high`, `xhigh` and `max`. It is absent when there is no choice to offer:
+- **Claude Code** takes `low` to `max` on each of its models.
+- **Codex** takes those its own model list states (`supported_reasoning_levels`), without its `ultra` and `persistent`, which change how it works and not only how long it thinks.
+- **Pi** takes those its own model list allows: a model that reasons takes `minimal` to `high`, and `xhigh` or `max` only with an entry in its `thinkingLevelMap`; a `null` entry takes a level out.
+- **Antigravity CLI** names the effort in the model id (`gemini-4-neon-high`), so each model has one.
+- **OpenCode** has none: its option was not verified.
+
+Agents do not report a level they cannot apply. Pi moves to the nearest one, Claude Code falls back to its default and Codex passes it on. So AI Meter offers only what it knows the model takes, and `describe_dispatch` refuses the rest.
+
+**`pools`** gives each pool once, with `max_new_jobs_now`, `remaining_share` and `binding_limit`, the tightest limit, whose own count is `remaining` out of `limit` (38 of 50 requests a day, say). A pool whose service reports no count has none of these: its room is unknown. Models in one pool share it, so plan by pool, not by model.
+
+**`plans`** says how every subscription plan stands, whether or not the request set `include_plan` ([Subscription plans](#subscription-plans)).
 
 **`excluded`** groups the other models by service and reason, with `until` when the reason ends at a known time:
 
@@ -236,6 +251,7 @@ The same snapshot, request, leases, preferences and known sizes give the same or
 | `key_discovery_off` | Key discovery is turned off, so the agents' keys cannot be checked |
 | `rate_limited` | The service answered "too many requests"; `until` is when AI Meter may ask again |
 | `exhausted` | A counter the service reports is used up, or a free tier has nothing left beyond its reserve; `until` is its reset |
+| `local_server_unreachable`, `local_server_not_reachable_from_wsl`, `not_offered_by_local_server`, `not_text_model`, `local_models_off` | A [local model](#local-models) whose server is down, out of reach, does not serve that model, says it gives no text, or is not read |
 
 AI Meter sees only the rate limits of its own reads and the counters services report. Rate limits an agent hits during a task are counted when its plugin releases the task's lease.
 
@@ -245,10 +261,19 @@ AI Meter sees only the rate limits of its own reads and the counters services re
 |---|---|
 | `free_tier_budget` | The model is priced and free only within a daily allocation. Stop the agent as soon as its requests cost more than the `budget.max_cost` that `claim_capacity` returns, and release the lease with their `cost` |
 | `openrouter_byok_fallback` | OpenRouter can retry a `:free` request that hit the free route's limit on a provider key the user linked to OpenRouter (BYOK), billed to that provider account. The catalogue's zero price cannot show this. Watch `output.cost` and stop the agent at the first request priced above zero, or ask the user to unlink BYOK keys before delegating |
+| `plan_overage_on_in_agent` | The plan agent's own settings let the user's sessions pay past the plan's limits (Antigravity CLI's `useG1Credits`). Delegated tasks start with that setting off, so this is for the user to know, not a reason to stop |
+
+### Local models
+
+A model served on this PC costs nothing and draws on no one's quota. It is a candidate when both of these hold:
+- **an agent is configured to call it at a loopback address.** Pi's own configuration, `~/.pi/agent/models.json` (`local_models` in its [definition](#agent-definitions)), has providers with a `baseUrl` and models, each with an optional `baseUrl` of its own. Only a model whose address is on `127.0.0.1`, `localhost` or `::1` counts. A paid provider with the same model id (`qwen4-max` on a cloud service, say) never does: the address decides, not the name. The file is read only with *Use API keys already on the PC* on, since it holds keys too; no key is read for a local model.
+- **a local server AI Meter sees answers for that exact model id on that port.** Loaded models count for every server; llama-swap's `/v1/models` adds the models it starts on demand, read without starting any. A model the server says gives no text (`architecture.output_modalities` without `text`) is excluded; one it says nothing about is kept, as the agent was configured to call it. An agent in WSL reaches a server on Windows only with mirrored networking (`networkingMode=mirrored` in `%USERPROFILE%\.wslconfig`); WSL's own servers are forwarded to Windows either way.
+
+A local candidate has `service` set to the agent's provider id (`qwen4-locale`), so `describe_dispatch` fills `--provider` and `--model` as for any other, `billing: "local"`, `free.kind: "local"`, and a pool per server (`local:8800`) that takes one task at a time. Its `local` object gives `server`, `server_where`, `port`, `context_source` and `unverified`. Neither Pi's configuration nor llama-swap states tool support, so a task that needs tools gets the model with `unverified: ["tools"]`, as a [best-effort](#best-effort-candidates) candidate would, but without asking for consent: a task that fails on a local model costs only time. A model started on demand may take a while to load, and on a single card it may stop another model.
 
 ### Subscription plans
 
-Many users also pay for a Claude or ChatGPT plan, whose 5-hour and weekly windows often reset with room left. With `include_plan`, `list_candidates` also offers that room: **Claude Code on the Claude plan** and **Codex on the ChatGPT plan** (service `openai`), each with its own sign-in ([ADR 0003](adr/0003-delegation-on-subscription-plans.md)). A task on a plan never draws on pay-as-you-go billing.
+Many users also pay for a Claude, ChatGPT or Google AI plan, whose 5-hour and weekly windows often reset with room left. With `include_plan`, `list_candidates` also offers that room: **Claude Code on the Claude plan**, **Codex on the ChatGPT plan** (service `openai`) and **Antigravity CLI on a Google account's quotas** (service `antigravity`), a Google AI plan's or the free tier's, each with its own sign-in ([ADR 0003](adr/0003-delegation-on-subscription-plans.md)). A task on a plan never draws on pay-as-you-go billing.
 
 **When a plan is offered.** All of these must hold, and each failure is an `excluded` reason:
 
@@ -256,20 +281,39 @@ Many users also pay for a Claude or ChatGPT plan, whose 5-hour and weekly window
 |---|---|
 | `plan_not_requested` | The request did not set `include_plan` |
 | `plan_off_in_settings` | The user has not allowed this plan in Settings › MCP › Subscription plans (off by default) |
-| `coordinator_unknown` | The request did not say which service the coordinator runs on, so its own plan could not be left out |
-| `same_plan_as_coordinator` | The coordinator runs on this plan: a task there would save nothing. AI Meter cannot tell two accounts of one service apart, and does not try |
+| `coordinator_unknown` | The request did not say which service the coordinator runs on, or gave a name AI Meter does not know, so its own plan could not be left out. Known names, in any case: a service's id or name (`openai`, ChatGPT), an agent's (`codex`, Claude Code), or `other` for a coordinator on none of the services AI Meter reads |
+| `same_plan_as_coordinator` | The coordinator runs on this plan: a task there would save nothing. AI Meter does not know which account the coordinator is on, so two accounts of one service count as the same plan |
 | `plan_usage_unknown` | No reading of the plan's windows, or one older than 15 minutes: room is never assumed |
-| `plan_sign_in_not_confirmed` | The reading does not show a plan sign-in: Claude's usage endpoint, or `chatgpt` in Codex's `account/read` (an API key, or a reading from logs, does not count) |
+| `plan_sign_in_not_confirmed` | The reading does not show a plan sign-in: Claude's usage endpoint, `chatgpt` in Codex's `account/read`, or, for Antigravity, a consumer Google account in the `loadCodeAssist` answer to Antigravity CLI's own Google OAuth sign-in: a Google AI plan (`paidTier` `g1-…`) or, without a `paidTier`, the free tier (`currentTier` `free-tier`), neither managed by Google Cloud or Workspace nor with a project of the user's own. An API key, ADC or a reading from logs does not count |
+| `plan_account_not_confirmed` | The windows AI Meter read are not known to be of the account the agent is signed in to where it would run: another account has other windows and may have paid usage on. AI Meter reads each service through one sign-in (Windows first, then WSL), so it happens when Windows and WSL use two accounts, for a few minutes after the user changes account, and when a sign-in names no account. Only the opaque key of the account is compared, in memory; no answer contains it |
 | `plan_extra_usage_on` | Claude's extra usage is on: past the plan's limits it bills. Turn it off on claude.ai to delegate |
 | `plan_credits_on` | Codex has credits (a balance, or unlimited): past the plan's limits it spends them |
 | `plan_reserve` | A window is at or below the share the user keeps (by default 40% of the 5-hour window, 25% of the weekly one); `until` is when it resets |
 | `plan_models_unknown` | Codex's model list (`~/.codex/models_cache.json`) could not be read |
 
-The windows are the 5-hour one, the weekly one, and the weekly one of the model when the plan has it (Claude's "Opus" window binds Opus only). A plan takes one task at a time (pool `<service>:plan`), and its leases and rate limits count as for free pools.
+The windows are the 5-hour one, the weekly one, and the weekly one of the model when the plan has it (Claude's "Opus" window binds Opus only). Antigravity's quota groups are independent: a model draws only on its own group's 5-hour and weekly windows (`gemini-…` on "Gemini", `claude-…` and `gpt-…` on "Claude + GPT"), each with the user's reserve, so a used-up group never blocks the other; a model no group names is `plan_usage_unknown`. Its windows are named with the group (`7d Gemini`). A plan takes one task at a time (pool `<service>:plan`), and its leases and rate limits count as for free pools.
 
-**Models.** Claude Code offers `sonnet`, `opus`, `fable` and `haiku`, in that order (its definition's list); Codex the models its own cache lists for people to pick, in Codex's order. Plan models must meet the task's `tools`, `min_context` and `min_output_tokens` like free ones, with the same reasons, and a limit nobody states fails a stated need (`context_unknown`, `output_unknown`). The stated limits: Codex's cache gives each model's context window; Claude Code's definition gives `sonnet`'s context (1,000,000) and reply size (128,000), as Claude Code itself reported them on 2026-11-12, and nothing for the other aliases.
+**`plans`: the room is always shown.** Every answer lists each plan AI Meter reads or whose agent it finds, so a coordinator can tell the user what room there is before asking to use it. Seeing a plan never makes it a candidate.
 
-**Order.** Free candidates come first and the plan is the fallback, except when a plan's room is about to be lost: a 5-hour window resetting within the hour, or a weekly one within a day, with room above the reserve. Such a plan comes before every free candidate. Among a plan's candidates its own model order holds. `rank.plan` is `expiring` or `fallback`, and `rank.why` says which.
+```json
+"plans": [
+  { "service": "openai", "runtime": "codex", "places": [ { "name": "codex", "where": "wsl", "distro": "Ubuntu" } ],
+    "status": "needs_agreement", "models": ["gpt-6.3-astra"], "read_at": "…",
+    "windows": [ { "window": "5h", "remaining_percent": 62, "reserve_percent": 40, "resets_at": "…" } ] },
+  { "service": "claude", "runtime": "claude", "places": [ … ], "status": "unavailable", "reason": "same_plan_as_coordinator", … }
+]
+```
+
+- `status` is `ready` (the request set `include_plan`, and the plan can take a task), `needs_agreement` (it could, but only `include_plan` offers it, which takes the user's agreement) or `unavailable`, with `reason` and, when known, `until`. It speaks of the plan, not of the task: a model can still be excluded for the task's own needs.
+- `reason` is one of those above, or why the agent cannot run here: `no_runtime` when it was not found, or a reason of `runtimes.unsupported`. The coordinator's own plan is always `same_plan_as_coordinator`. A plan is unavailable for its room only when none of its models has any.
+- `windows` are all the plan's windows, with `models` on one that covers only some. They are given even when the plan is unavailable, the coordinator's own included. Check `read_at`: after 15 minutes a reading no longer counts as room.
+- `expiring: true` when room is about to be lost at a reset.
+
+**Models.** Claude Code offers `sonnet`, `opus`, `fable` and `haiku`, in that order (its definition's list); Codex the models its own cache lists for people to pick, in Codex's order. Plan models must meet the task's `tools`, `min_context` and `min_output_tokens` like free ones, with the same reasons, and a limit nobody states fails a stated need (`context_unknown`, `output_unknown`). The stated limits: Codex's cache gives each model's context window; Claude Code's definition gives `sonnet`'s context (1,000,000) and reply size (128,000), as Claude Code itself reported them on 2026-11-12, and nothing for the other aliases. Antigravity CLI offers the Gemini models its definition lists, in that order, with no stated limits.
+
+**What AI Meter cannot see for Antigravity.** Its reading names the AI credit type a Google AI plan may use, not a balance, and whether credits pay for overage is a setting of the CLI, not of the account; AI Meter therefore never reports `plan_credits_on` for it. It reads that setting (`useG1Credits` in `~/.gemini/antigravity-cli/settings.json`, where the candidate runs) only to add the warning `plan_overage_on_in_agent`. The guard is the dispatch, which starts every task with `useG1Credits` off, no model provider and no Google Cloud project in `--settings`, plus the sign-in check (`agy login --status` must say `(Google OAuth)`). With Antigravity CLI's newer, unified sign-in AI Meter asks only about the consumer account, so the plan counts as confirmed only when the sign-in itself names a consumer account (`auth_method`). The plan sign-in is read once per account. Both groups share one pool, so the plan takes one task at a time. A free-tier account was not tried live: if its reading has no quota groups, the plan is `plan_usage_unknown`.
+
+**Order.** Free candidates come first and plans are the fallback. A plan whose room is about to be lost (a 5-hour window resetting within the hour, or a weekly one within a day, with room above the reserve) comes before other plans, after every free candidate ([ADR 0007](adr/0007-delegation-without-polling.md) decision 5, which changed this order on 2026-12-21). Among a plan's candidates its own model order holds. `rank.plan` is `expiring` or `fallback`, and `rank.why` says which.
 
 **What a plan candidate adds:**
 
@@ -337,13 +381,14 @@ AI Meter starts nothing. A coordinator plugin runs the agent ([ADR 0002](adr/000
 5. Read the output as `output` describes. `renew_capacity` during long tasks. For a free tier, stop the agent once its requests cost more than the lease's `budget.max_cost`.
 6. `release_capacity` with the outcome, and the `cost` the agent reported.
 
-The [AI Meter delegation plugin](../plugins/ai-meter/README.md) for Claude Code and Codex follows these steps.
+The [AI Meter delegation plugin](../plugins/ai-meter/README.md) for Claude Code, Codex and Antigravity CLI follows these steps.
 
-**`describe_dispatch`** takes the candidate (`service`, `model`, `runtime`, and `where` and `distro` to pick its place), `mode` (`read_only` by default, or `modify`), `workspace`, `from`, which is where the plugin runs (`windows` by default, or `wsl`), `managed` and, for a plan candidate, `coordinator`. For a managed copy, `managed: true` with `where` (and `distro`) picks the copy; without `where`, the preferred one is described.
-- It describes only agents and places with a verified dispatch: Pi in WSL, OpenCode in WSL and on Windows, and Claude Code and Codex on a plan in WSL, and the managed Pi on Windows and inside WSL. Anything else answers `supported: false` with the reason.
+**`describe_dispatch`** takes the candidate (`service`, `model`, `runtime`, and `where` and `distro` to pick its place), `mode` (`read_only` by default, or `modify`), `workspace`, `from`, which is where the plugin runs (`windows` by default, or `wsl`), `effort` (one of the candidate's [`efforts`](#choosing-where-to-run-a-task-list_candidates)), `managed` and, for a plan candidate, `coordinator`. For a managed copy, `managed: true` with `where` (and `distro`) picks the copy; without `where`, the preferred one is described.
+- It describes only agents and places with a verified dispatch: Pi in WSL, OpenCode in WSL and on Windows, Claude Code, Codex and Antigravity CLI on a plan in WSL, and the managed Pi on Windows and inside WSL. Anything else answers `supported: false` with the reason.
+- **`effort`** adds the agent's own option after its arguments (Claude Code's `--effort`, Codex's `model_reasoning_effort`, Pi's `--thinking`), and the answer repeats it. An effort the model does not take answers `supported: false` with those it does. Without `effort`, the agent's own default stands.
 - **A plan agent** ([Subscription plans](#subscription-plans)) comes with `billing: "included_in_plan"`, `environment_policy: "clean"` and a `sign_in_check`:
   - `environment_policy: "clean"`: start the agent with only what a program needs (system folders, home, PATH) plus `environment`, never the plugin's own environment, so no API key, base URL or coordinator session variable reaches it. From Windows into WSL the description already uses `env -i HOME=… LANG=C.UTF-8 PATH=…`.
-  - `sign_in_check`: `program` and `arguments` of the agent's own status command, in the same place and environment, and what shows a plan sign-in: `json_field` equal to `expect` in its JSON (Claude Code: `authMethod` is `claude.ai`), or `text` in its output (Codex: "Logged in using ChatGPT", on stderr). Read only that; start the agent only when it holds.
+  - `sign_in_check`: `program` and `arguments` of the agent's own status command, in the same place and environment, and what shows a plan sign-in: `json_field` equal to `expect` in its JSON (Claude Code: `authMethod` is `claude.ai`), or `text` in its output (Codex: "Logged in using ChatGPT", on stderr; Antigravity CLI: "(Google OAuth)"). Read only that; start the agent only when it holds.
   - Claude Code runs with `--safe-mode --restricted --strict-mcp-config` (no user `CLAUDE.md`, skills, plugins, hooks, MCP servers or settings files, so no `apiKeyHelper`), never `--bare`, which accepts only API keys. Codex runs with `--ignore-user-config`, `forced_login_method="chatgpt"`, `skills.include_instructions=false`, `project_doc_max_bytes=0` and its plugins, apps, hooks, memories and sub-agents disabled.
   - `output.billing` says how the agent's events show billed usage: Claude Code's `apiKeySource` other than `none`, or a `rate_limit_event` with `isUsingOverage`. Stop the agent then. Codex's events say nothing about billing: its guard is `forced_login_method` and AI Meter's `plan_credits_on`.
   - An `error` says when the plan is not allowed in Settings, the coordinator is missing or on the same plan, or the plan does not offer the model.
@@ -378,6 +423,7 @@ The [AI Meter delegation plugin](../plugins/ai-meter/README.md) for Claude Code 
 **Leases.**
 - `claim_capacity` refuses when the pool has no room. The answer includes the pool's `headroom`, with `blocking.reason`: `exhausted`, `rate_limited` or `leased`.
 - A lease lasts `ttl_seconds` (default 1800, at most 7200) unless renewed. Unreleased leases expire with an unknown outcome.
+- `claim_capacity` for a free pool returns its `billing` (`free` or `free_tier`) and its `headroom` as it was before the lease, so a plugin can compare it with the same pool in `get_limits`' `free_pools` after the task.
 - `claim_capacity` for a free-tier pool also returns its `budget` (see [Free tiers](#free-tiers-cloudflare-workers-ai)).
 - `claim_capacity` for a plan candidate takes `coordinator`, checks the plan's windows again (a reserve reached since `list_candidates` refuses it with `blocking.reason: "plan_reserve"`) and returns `billing` and the `plan` the task draws on.
 - `release_capacity` takes `outcome`, `requests`, `rate_limited`, `retry_after_seconds`, the tokens and `cost`, in US dollars as the agent priced the requests. A rate limit closes the pool until `retry_after_seconds`, or for a minute. The cost counts against a free tier's budget at once.
@@ -524,14 +570,16 @@ The coding agents AI Meter knows are data, like services: `agents/*.json`, built
 | `folders` | Settings folders relative to the home: any one shows the agent is set up |
 | `keys` | Where the agent keeps API keys: a home-relative `file` and a JSON `path`, with `{id}` for the service's aliases (`auth.ids` in its service definition), or a `file` with `"format": "env"`, a dotenv file of `NAME=value` lines read by the variable names in the service's `auth.env` (Hermes keeps its keys this way) |
 | `package` | npm package, to read the version without running the agent; an agent npm installed in WSL also needs `node` |
-| `models` | The agent's own model list, for [best-effort candidates](#best-effort-candidates) and a plan's models: `format` (`pi`, `models.dev` or `codex`), `file` under `{home}/` or `{package}/` with `{provider}` for the service's alias, and optional `versions` whose layout was checked. Pi: `{package}/node_modules/@earendil-works/pi-ai/dist/providers/data/{provider}.json` for 1.x; OpenCode: `{home}/.cache/opencode/models.json`; Codex: `{home}/.codex/models_cache.json`, of which only each model's slug, name, visibility, priority and context window are read |
+| `models` | The agent's own model list, for [best-effort candidates](#best-effort-candidates) and a plan's models: `format` (`pi`, `models.dev` or `codex`), `file` under `{home}/` or `{package}/` with `{provider}` for the service's alias, and optional `versions` whose layout was checked. Pi: `{package}/node_modules/@earendil-works/pi-ai/dist/providers/data/{provider}.json` for 1.x; OpenCode: `{home}/.cache/opencode/models.json`; Codex: `{home}/.codex/models_cache.json`, of which only each model's slug, name, visibility, priority, context window and reasoning levels are read |
+| `local_models` | The user's own model configuration, for [local models](#local-models): `format` (`pi-custom`) and `file` under `{home}/` only. Pi: `{home}/.pi/agent/models.json`, of which each provider's `baseUrl` and each model's `id`, `name`, `baseUrl`, `contextWindow`, `maxTokens`, `reasoning`, `thinkingLevelMap` and `cost` are read |
 | `program_folders` | Further home-relative folders per place where the program may be, searched after the usual ones; `*` stands for each subfolder, most recently written first (Codex's app keeps `codex.exe` in `AppData/Local/OpenAI/Codex/bin/<build>`) |
-| `plan` | For an agent that runs on a subscription plan with its own sign-in ([Subscription plans](#subscription-plans)): `service` (whose windows AI Meter reads), optional `models`, most suitable first: ids, or objects with `id` and the `context_tokens` and `max_output_tokens` a source states (otherwise the agent's `models` list), and `sign_in`: the `arguments` of its status command, with `json_field` and `expect`, or `text`, that show a plan sign-in. A plan without a sign-in check is ignored |
+| `plan` | For an agent that runs on a subscription plan with its own sign-in ([Subscription plans](#subscription-plans)): `service` (whose windows AI Meter reads), optional `models`, most suitable first: ids, or objects with `id`, the `context_tokens` and `max_output_tokens` a source states and the `efforts` this id takes, when not all of the agent's (otherwise the agent's `models` list), and `sign_in`: the `arguments` of its status command, with `json_field` and `expect`, or `text`, that show a plan sign-in. A plan without a sign-in check is ignored. Optional `overage_setting`: a home-relative JSON `file` and the true/false `field` in it that lets the agent's sessions pay past the plan; when it is on, candidates carry the warning `plan_overage_on_in_agent`. Only that field is used |
 | `dispatch` | How a plugin starts it. Without it, the agent is reported in `runtimes.unsupported` |
 | `dispatch.environment_policy` | `clean`: the plugin starts the agent from an empty environment plus `environment`, never its own (plan agents). A place may state `no_credentials` instead (the managed Pi, both copies): the plugin's own environment without the variables that hold keys, tokens or service addresses, so the agent keeps `PATH` and the user's tools but none of the coordinator's credentials |
 | `dispatch.places` | The verified places, each with `versions` (`"1.x"` matches every 1.* version, `"1.4.0"` only that one), optional `executables` (native Windows programs inside the npm package) and optional own `arguments` and `environment`. Besides `windows` and `wsl`, the user's own installations, a place may be `managed` (the copy AI Meter keeps on Windows) or `managed_wsl` (the copy it keeps inside WSL; see below) |
 | `dispatch.arguments` | The argument list per mode, `read_only` and `modify`. `read_only` must be enforced by what the agent is given, such as Pi's `--tools` list or OpenCode's per-agent `permission` in `OPENCODE_CONFIG_CONTENT` (see `agents/opencode.json`), never by an agent's name and defaults alone |
 | `dispatch.environment` | Variables to set. A value written as a JSON object is serialised after its placeholders are filled, so a model id cannot change its structure |
+| `dispatch.effort` | How a task asks for a reasoning effort: `arguments`, added after the agent's own, with the placeholder `{effort}`, and the `levels` they take. Ignored without a known level or the placeholder. Without it, only a plan model whose `efforts` are stated has any: the id itself then fixes the effort |
 | `dispatch.output`, `dispatch.notes` | Returned as they are in `describe_dispatch` |
 
 The `managed` and `managed_wsl` places ([Managed Pi](#managed-pi); `agents/pi.json` is the only built-in definition with them) are not installations the user made, so AI Meter does not look for them: each counts when the user installed that copy. They hold the same fields; for `managed_wsl`, `commands` is `none` in `read_only` and `bash` in `modify`, with no `alternatives`, and its notes state the limits of tasks on Windows folders. Their own `output` and `notes` are added to the shared ones, and it may hold:

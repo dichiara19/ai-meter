@@ -378,6 +378,21 @@ namespace AIMeter
             return null;
         }
 
+        /// <summary>The account Claude Code is signed in to under a home folder (Usage.PlanAccount); null when it is signed out or does not say which.</summary>
+        internal static string AccountIn(string home)
+        {
+            return AccountOf(Json.Obj(Json.ParseFile(Path.Combine(home, @".claude\.credentials.json")), "claudeAiOauth"), home);
+        }
+
+        /// <summary>The key of a sign-in's account and organisation, as the sign-in names them or, from an older CLI, the profile beside it.</summary>
+        private static string AccountOf(Dictionary<string, object> oauth, string home)
+        {
+            if (string.IsNullOrEmpty(Json.Str(oauth, "accessToken"))) return null;
+            var named = Json.Str(oauth, "accountUuid") != null ? oauth : Json.Obj(Json.ParseFile(Path.Combine(home, ".claude.json")), "oauthAccount");
+            string account = Json.Str(named, "accountUuid"), organisation = Json.Str(named, "organizationUuid");
+            return string.IsNullOrEmpty(account) || string.IsNullOrEmpty(organisation) ? null : HistoryStore.Hash(account + "|" + organisation);
+        }
+
         private Usage Fetch(string credsPath)
         {
             var oauth = Json.Obj(Json.ParseFile(credsPath), "claudeAiOauth");
@@ -391,6 +406,8 @@ namespace AIMeter
             }
             string token = Json.Str(oauth, "accessToken");
             if (string.IsNullOrEmpty(token)) { needsLogin = true; return null; }
+            string home = Path.GetDirectoryName(Path.GetDirectoryName(credsPath));
+            string planAccount = AccountOf(oauth, home);   // With the token, before the request: the sign-in may change meanwhile.
 
             try
             {
@@ -410,11 +427,11 @@ namespace AIMeter
                     var usage = Parse(Json.Parse(body));
                     if (usage != null)
                     {
-                        string home = Path.GetDirectoryName(Path.GetDirectoryName(credsPath));
                         var account = Json.Obj(Json.ParseFile(Path.Combine(home, ".claude.json")), "oauthAccount");
                         string accountId = Json.Str(account, "accountUuid"), organisationId = Json.Str(account, "organizationUuid");
                         // Profile IDs survive token renewal. Without them, isolate this credential instead.
                         usage.Identity = HistoryStore.Hash(accountId != null ? accountId + "|" + organisationId : token);
+                        usage.PlanAccount = planAccount;
                     }
                     return usage;
                 }

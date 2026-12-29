@@ -297,6 +297,7 @@ namespace AIMeter
             {
                 typeof(AntigravityProvider).GetField("project", field).SetValue(provider, "p");
                 typeof(AntigravityProvider).GetField("plan", field).SetValue(provider, "pro");
+                typeof(AntigravityProvider).GetField("planSignIn", field).SetValue(provider, AntigravityProvider.GoogleAiSignIn);
                 typeof(AntigravityProvider).GetField("live", field).SetValue(provider, new Usage { At = now });
             };
             provider.Follow(file);
@@ -308,6 +309,7 @@ namespace AIMeter
             provider.Follow(expired);
             fill();
             provider.Follow(AntigravitySignIn("d", "d@example.com", true, now.AddHours(1)));
+            Assert(get("planSignIn") == null, "Another account inherited the previous one's confirmed plan, so delegation could have used it.");
             Assert(get("project") == null && get("plan") == null && get("live") == null, "Another account of the same kind kept the previous one's project, plan and quotas.");
         }
     }

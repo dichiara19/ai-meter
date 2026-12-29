@@ -21,14 +21,22 @@ namespace AIMeter
 
         /// <summary>The structured warning that OpenRouter may bill a :free request to a provider key linked to it (BYOK).</summary>
         public const string ByokFallback = "openrouter_byok_fallback";
+        /// <summary>The structured warning that a plan agent's own settings let the user's sessions pay past the plan (AgentPlan.OverageOn).</summary>
+        public const string PlanOverage = "plan_overage_on_in_agent";
+
+        /// <summary>
+        /// The reasoning efforts a task can ask for, weakest first: the names Claude Code, Codex and Pi share. Codex's own
+        /// "ultra" and "persistent" are left out, as they change how it works and not only how long it thinks.
+        /// </summary>
+        public static readonly string[] Efforts = { "minimal", "low", "medium", "high", "xhigh", "max" };
 
         /// <summary>
         /// Describe how to run the agent of an access (runtime, place and provider) on a model, from the agent's definition
         /// (agents/*.json). from is where the plugin runs ("windows" or "wsl"): a plugin on Windows reaches an agent in
         /// WSL through wsl.exe, which must already be running. workspace is the folder the task works in; it is a
-        /// placeholder when not given.
+        /// placeholder when not given. effort is one of EffortsOf, or null for the agent's own default.
         /// </summary>
-        public static Plan Describe(RuntimeAccess access, string model, string mode, string workspace, string from, string distro, string version)
+        public static Plan Describe(RuntimeAccess access, string model, string mode, string workspace, string from, string distro, string version, string effort = null)
         {
             var plan = new Plan { Runtime = access.Runtime, Where = access.Where, Version = version, Mode = mode ?? ReadOnly };
             if (plan.Mode != ReadOnly && plan.Mode != Modify) return plan.Refuse("mode must be read_only or modify");
@@ -51,6 +59,14 @@ namespace AIMeter
             if (access.Managed) plan.ManagedConfig = from == "windows" && access.Where == "wsl" ? access.ConfigFolderFromWindows : access.ConfigFolder;
             if (access.Managed && string.IsNullOrEmpty(plan.ManagedConfig)) return plan.Refuse("the managed copy's configuration folder is not known from Windows");
             plan.VersionVerified = place.Verifies(version);
+            if (effort != null)
+            {
+                // Agents replace an effort the model does not take without a word, so it is refused here.
+                var efforts = EffortsOf(access, model);
+                if (!efforts.Contains(effort))
+                    return plan.Refuse(efforts.Count == 0 ? kind.Name + " offers no choice of effort for this model" : "this model's effort through " + kind.Name + " can be " + string.Join(", ", efforts));
+                plan.Effort = effort;
+            }
             string folder = string.IsNullOrEmpty(workspace) ? "{workspace}" : workspace;
             string unsafeValue = Unsafe("model", model) ?? Unsafe("provider", access.Provider) ?? Unsafe("workspace", workspace) ?? Unsafe("distribution", distro) ??
                 Unsafe("program", access.Program) ?? Unsafe("home", access.Home) ?? Unsafe("configuration folder", access.ConfigFolder);
@@ -61,12 +77,14 @@ namespace AIMeter
             var values = new Dictionary<string, string>
             {
                 { "provider", access.Provider }, { "model", model }, { "workspace", access.Where == "wsl" && from == "windows" ? "." : folder },
-                { "config", access.ConfigFolder },
+                { "config", access.ConfigFolder }, { "effort", effort },
             };
+            // An agent without effort arguments has the effort in the model id itself (AgentPlanModel.Efforts).
+            var effortArguments = effort == null || kind.Dispatch.Effort == null ? new List<string>() : kind.Dispatch.Effort.Arguments;
             List<string> template;
             if (!(place.Arguments ?? kind.Dispatch.Arguments).TryGetValue(plan.Mode, out template))
                 return plan.Refuse(access.Runtime + " has no arguments for " + plan.Mode);
-            var agent = template.Select(a => Fill(a, values)).ToList();
+            var agent = template.Concat(effortArguments).Select(a => Fill(a, values)).ToList();
             foreach (var kv in place.Environment ?? kind.Dispatch.Environment)
                 plan.Environment[kv.Key] = kv.Value is string ? Fill((string)kv.Value, values) : Json.Serialize(FillAll(kv.Value, values));
             plan.Output = new Dictionary<string, string>(kind.Dispatch.Output);
@@ -82,7 +100,7 @@ namespace AIMeter
             {
                 if (access.Managed && !access.Shells.Contains(alternative.Key)) continue;
                 List<string> other;
-                if (alternative.Value.TryGetValue(plan.Mode, out other)) plan.Alternatives[alternative.Key] = other.Select(a => Fill(a, values)).ToList();
+                if (alternative.Value.TryGetValue(plan.Mode, out other)) plan.Alternatives[alternative.Key] = other.Concat(effortArguments).Select(a => Fill(a, values)).ToList();
             }
             // A plan agent starts from an empty environment, so no API key or base URL can make it bill the API (ADR 0003).
             // A policy this version does not know is refused, never read as "inherit everything".
@@ -149,9 +167,11 @@ namespace AIMeter
                 };
                 plan.Billing = Candidates.IncludedInPlan;
             }
-            plan.Warnings.AddRange(Warnings(access.Service));
+            plan.Warnings.AddRange(Warnings(access));
             if (plan.Warnings.Contains(ByokFallback))
                 plan.Notes.Add("OpenRouter can route a :free model to a provider key you linked (BYOK), billed to that account.");
+            if (plan.Warnings.Contains(PlanOverage))
+                plan.Notes.Add(kind.Name + "'s own settings let the user's sessions pay past the plan's limits (" + kind.Plan.OverageField + "). This task starts with that off; the user's own sessions do not.");
             if (!plan.VersionVerified)
                 plan.Notes.Add("This " + access.Runtime + " version" + (version == null ? " is unknown" : " (" + version + ") is outside the verified range") + "; the description may not fit it.");
             plan.Supported = true;
@@ -159,13 +179,36 @@ namespace AIMeter
         }
 
         /// <summary>
-        /// Structured warnings about a service's free models that a plugin must act on. OpenRouter: a :free request
-        /// that hits the free route's limit can be retried on a provider key the user linked (BYOK) and billed there,
-        /// which neither the catalogue price nor AI Meter can see.
+        /// The reasoning efforts a task can ask of a model through an access's agent, weakest first; empty when there is no
+        /// choice to offer. They are those the agent's definition verified, less any the model does not take: by the
+        /// definition for a plan whose models it lists, otherwise by the agent's own model list, without which nothing is
+        /// known and nothing is offered.
         /// </summary>
-        internal static List<string> Warnings(string service)
+        internal static IList<string> EffortsOf(RuntimeAccess access, string model)
         {
-            return service == "openrouter" ? new List<string> { ByokFallback } : new List<string>();
+            var kind = Agents.Get(access.Runtime);
+            if (kind == null || kind.Dispatch == null) return new string[0];
+            var levels = kind.Dispatch.Effort == null ? null : kind.Dispatch.Effort.Levels;
+            var listed = access.Plan && kind.Plan != null ? kind.Plan.Models.FirstOrDefault(m => m.Id == model) : null;
+            if (listed != null && listed.Efforts.Length == 0) return levels ?? new string[0];
+            // Without arguments to pass one, only an effort the definition ties to the model id itself is a choice.
+            if (listed != null) return levels == null ? listed.Efforts : levels.Where(listed.Efforts.Contains).ToArray();
+            var known = levels == null ? null : AgentModels.Find(access, model);
+            return known == null || known.Efforts == null ? new string[0] : levels.Where(known.Efforts.Contains).ToArray();
+        }
+
+        /// <summary>
+        /// Structured warnings about a candidate's cost. OpenRouter: a :free request that hits the free route's limit can
+        /// be retried on a provider key the user linked (BYOK) and billed there, which neither the catalogue price nor
+        /// AI Meter can see, so a plugin must watch each request's price. A plan agent whose own settings allow paid
+        /// usage past the plan: delegated tasks start with it off, so it is for the user to know, not a reason to stop.
+        /// </summary>
+        internal static List<string> Warnings(RuntimeAccess access)
+        {
+            var warnings = new List<string>();
+            if (access.Service == "openrouter") warnings.Add(ByokFallback);
+            if (access.PlanOverageOn) warnings.Add(PlanOverage);
+            return warnings;
         }
 
         /// <summary>
@@ -184,12 +227,12 @@ namespace AIMeter
         }
 
         /// <summary>
-        /// A template with {provider}, {model}, {workspace} and {config} filled in one pass, so a value is never read as
-        /// a placeholder. A placeholder without a value (config, for an installation of the user's) stays as written.
+        /// A template with {provider}, {model}, {workspace}, {config} and {effort} filled in one pass, so a value is never
+        /// read as a placeholder. A placeholder without a value (config, for an installation of the user's) stays as written.
         /// </summary>
         private static string Fill(string template, Dictionary<string, string> values)
         {
-            return Regex.Replace(template, @"\{(provider|model|workspace|config)\}", m => values[m.Groups[1].Value] ?? m.Value);
+            return Regex.Replace(template, @"\{(provider|model|workspace|config|effort)\}", m => values[m.Groups[1].Value] ?? m.Value);
         }
 
         /// <summary>
@@ -232,6 +275,8 @@ namespace AIMeter
         internal sealed class Plan
         {
             public string Runtime, Where, Version, Mode, Program, WorkingDirectory, Stop, Reason;
+            /// <summary>The reasoning effort asked for; null for the agent's own default.</summary>
+            public string Effort;
             public bool Supported, VersionVerified;
             /// <summary>Start from an empty environment plus Environment, never the plugin's own (plan agents).</summary>
             public bool CleanEnvironment;

@@ -96,7 +96,7 @@ namespace AIMeter
         private string PlanName(string service)
         {
             var provider = LastState(service);
-            return provider != null ? provider.Name : service == "openai" ? "ChatGPT" : service == "claude" ? "Claude" : service;
+            return provider != null ? provider.Name : service == "openai" ? "ChatGPT" : service == "claude" ? "Claude" : service == "antigravity" ? "Antigravity" : service;
         }
 
         // ------------------------------------------------------------ apps:clients
@@ -171,7 +171,7 @@ namespace AIMeter
         private void BuildDelegationPlans()
         {
             Breadcrumb("MCP", "apps", L.T("Subscription plans"));
-            Hint(L.T("Delegated tasks can also run in Claude Code or Codex on the subscription, when the app requests it. A plan is skipped while extra usage or credits are active, and once a window reaches its reserve."));
+            Hint(L.T("Delegated tasks can also run in Claude Code, Codex or Antigravity CLI on the subscription, when the app requests it. A plan is skipped while extra usage or credits are active, and once a window reaches its reserve."));
             var rows = new List<FrameworkElement>();
             foreach (var kind in PlanAgents)
             {

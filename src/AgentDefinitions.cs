@@ -36,6 +36,11 @@ namespace AIMeter
         public AgentDispatch Dispatch;
         /// <summary>Where the agent keeps its own model list, for best-effort candidates; null when it declares none.</summary>
         public AgentModelSource Models;
+        /// <summary>
+        /// The user's own model configuration ("local_models"), for the providers it points at a server on this PC's
+        /// loopback address: local candidates (Candidates.SelectLocal); null when the agent declares none.
+        /// </summary>
+        public AgentModelSource LocalModels;
         /// <summary>The subscription plan the agent can draw on when signed in to it (ADR 0003); null for agents that use keys.</summary>
         public AgentPlan Plan;
         /// <summary>
@@ -92,6 +97,9 @@ namespace AIMeter
             if (dispatch != null) kind.Dispatch = AgentDispatch.FromJson(dispatch);
             var models = Json.Obj(d, "models");
             if (models != null) kind.Models = AgentModelSource.FromJson(models);
+            var local = Json.Obj(d, "local_models");
+            if (local != null) kind.LocalModels = AgentModelSource.FromJson(local);
+            if (kind.LocalModels != null && !kind.LocalModels.File.StartsWith("{home}/", StringComparison.Ordinal)) kind.LocalModels = null;   // The user's own file, never the package's.
             var plan = Json.Obj(d, "plan");
             if (plan != null) kind.Plan = AgentPlan.FromJson(plan);
             var folders = Json.Obj(d, "program_folders");
@@ -127,6 +135,18 @@ namespace AIMeter
         public List<AgentPlanModel> Models = new List<AgentPlanModel>();
         public List<string> SignInArguments = new List<string>();
         public string SignInField, SignInValue, SignInText;
+        /// <summary>
+        /// The agent's own setting that lets its other sessions pay past the plan's limits ("overage_setting"): a
+        /// home-relative JSON file and the name of a true/false field; null when it has none. Its dispatch turns the
+        /// setting off for delegated tasks, so it only adds a warning (Dispatch.PlanOverage).
+        /// </summary>
+        public string OverageFile, OverageField;
+
+        /// <summary>Whether that setting is on in a home. A file that is missing or cannot be read says nothing: false.</summary>
+        public bool OverageOn(string home)
+        {
+            return OverageFile != null && OverageField != null && Json.Bool(Json.ParseFile(Path.Combine(home, OverageFile)), OverageField);
+        }
 
         public static AgentPlan FromJson(Dictionary<string, object> d)
         {
@@ -137,6 +157,14 @@ namespace AIMeter
                 SignInArguments = ServiceDefinition.Strings(signIn, "arguments").ToList(),
                 SignInField = Json.Str(signIn, "json_field"), SignInValue = Json.Str(signIn, "expect"), SignInText = Json.Str(signIn, "text"),
             };
+            var overage = Json.Obj(d, "overage_setting");
+            string file = Json.Str(overage, "file");
+            // Only a file inside the home, as for the agents' other files.
+            if (file != null && !file.Split('/', '\\').Contains(".."))
+            {
+                plan.OverageFile = RuntimeKind.Local(file);
+                plan.OverageField = Json.Str(overage, "field");
+            }
             // A model is its id, or an object with its id and the limits a source states for it.
             object list;
             var entries = d.TryGetValue("models", out list) ? list as IEnumerable : null;
@@ -149,6 +177,7 @@ namespace AIMeter
                     plan.Models.Add(new AgentPlanModel
                     {
                         Id = id, Context = (long)(Json.Num(spec, "context_tokens") ?? 0), MaxOutput = (long)(Json.Num(spec, "max_output_tokens") ?? 0),
+                        Efforts = Dispatch.Efforts.Where(ServiceDefinition.Strings(spec, "efforts").Contains).ToArray(),
                     });
                 }
             // Without a way to check the sign-in, a plan agent could start on an API key: such a plan is ignored.
@@ -162,6 +191,8 @@ namespace AIMeter
     {
         public string Id;
         public long Context, MaxOutput;
+        /// <summary>The reasoning efforts this model id takes, when not all of the agent's: one, for an id that names its effort. Empty when not stated.</summary>
+        public string[] Efforts = new string[0];
     }
 
     /// <summary>
@@ -178,7 +209,7 @@ namespace AIMeter
     /// How a plugin starts an agent: per verified place, the version range and (optionally) its own arguments and
     /// environment; otherwise the shared ones. Arguments are kept per mode (read_only, modify). Values may hold the
     /// placeholders {provider}, {model}, {workspace} and, for a managed copy, {config} (its own configuration folder);
-    /// an environment value written as a JSON object is serialised after the placeholders are filled, so a model id
+    /// {effort} has a value only in the arguments of "effort" (DispatchEffort). An environment value written as a JSON object is serialised after the placeholders are filled, so a model id
     /// cannot change its structure.
     /// </summary>
     internal sealed class AgentDispatch
@@ -186,6 +217,8 @@ namespace AIMeter
         public readonly Dictionary<string, DispatchPlace> Places = new Dictionary<string, DispatchPlace>();
         public Dictionary<string, List<string>> Arguments = new Dictionary<string, List<string>>();
         public Dictionary<string, object> Environment = new Dictionary<string, object>();
+        /// <summary>How a task asks the agent for a reasoning effort; null when the agent has no such option or it was not verified.</summary>
+        public DispatchEffort Effort;
         public readonly Dictionary<string, string> Output = new Dictionary<string, string>();
         public readonly List<string> Notes = new List<string>();
         /// <summary>
@@ -204,6 +237,7 @@ namespace AIMeter
                 Environment = Json.Obj(d, "environment") ?? new Dictionary<string, object>(),
                 CleanEnvironment = Json.Str(d, "environment_policy") == "clean",
                 EnvironmentPolicy = Json.Str(d, "environment_policy"),
+                Effort = DispatchEffort.FromJson(Json.Obj(d, "effort")),
             };
             var places = Json.Obj(d, "places");
             foreach (var where in new[] { "windows", "wsl", ManagedPi.Place, ManagedPi.PlaceInWsl })
@@ -245,6 +279,27 @@ namespace AIMeter
         private static Dictionary<string, List<string>> ArgumentsFrom(Dictionary<string, object> d)
         {
             return d == null ? null : d.ToDictionary(kv => kv.Key, kv => ServiceDefinition.Strings(d, kv.Key).ToList());
+        }
+    }
+
+    /// <summary>
+    /// How an agent is asked for a reasoning effort ("effort"): the arguments added after its own, with {effort}, and the
+    /// levels they take, of those Dispatch.Efforts names. A model may take fewer (Dispatch.EffortsOf).
+    /// </summary>
+    internal sealed class DispatchEffort
+    {
+        public List<string> Arguments;
+        public string[] Levels;
+
+        /// <summary>Null without a known level, or when no argument would carry it: the choice would be lost without a word.</summary>
+        public static DispatchEffort FromJson(Dictionary<string, object> d)
+        {
+            var effort = new DispatchEffort
+            {
+                Arguments = ServiceDefinition.Strings(d, "arguments").ToList(),
+                Levels = Dispatch.Efforts.Where(ServiceDefinition.Strings(d, "levels").Contains).ToArray(),
+            };
+            return effort.Levels.Length == 0 || !effort.Arguments.Any(a => a.Contains("{effort}")) ? null : effort;
         }
     }
 

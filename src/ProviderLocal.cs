@@ -71,6 +71,8 @@ namespace AIMeter
             long inUse;
             if (physicalMemory == 0) HostMemory.Windows(out inUse, out physicalMemory);
             var models = new List<LocalModel>();
+            var offers = new List<LocalOffer>();
+            var servedBy = new Dictionary<LocalModel, Server>();   // A model of a server other than llama-swap, to the server a client calls.
             bool running = false;
             swapPorts.Clear();
             // llama-swap first: the servers it starts must not be counted a second time.
@@ -95,7 +97,9 @@ namespace AIMeter
                     if (m.Name == null) m.Name = string.IsNullOrEmpty(srv.Proc) ? m.Server : srv.Proc;
                     // A llama-swap model is held by its own server; while that one's port is unknown, so is its process.
                     if (m.Port == 0 && srv.Kind != "llamaswap") m.Port = srv.Port;
+                    if (srv.Kind != "llamaswap") servedBy[m] = srv;
                 }
+                if (srv.Kind == "llamaswap") offers.AddRange(SwapOffers(srv.Port, srv.Where));
                 if (srv.Kind == "ollama" && srv.Where == "Windows") OllamaActivity(p, found);
                 AttachMemory(p, srv, found);
                 models.AddRange(found);
@@ -103,13 +107,19 @@ namespace AIMeter
             AttachWslMemory(p, models);
             // Before the video memory of the WSL machine is handed to a model alone there: it is not a proxy's.
             models.RemoveAll(m => !WorthShowing(m));
+            // Only what is shown is offered: a loopback proxy to a cloud service, found by the common interface alone,
+            // must never pass for a model that costs nothing.
+            Server served;
+            foreach (var m in models.Where(x => x.Name != null))
+                if (servedBy.TryGetValue(m, out served))
+                    offers.Add(new LocalOffer { Port = served.Port, Where = served.Where, Server = m.Server, Model = m.Name, Text = m.Makes == null ? (bool?)null : false, Context = m.Context });
             if (models.Any(m => m.Generic)) running = true;
             ShareWslMemory(p, models);
             AttachFileSizes(p, models);
             AttachSegments(models);
             AttachHeaders(p, models);
 
-            var st = new ProviderState { Id = "local", Name = L.T("Local models"), Models = models, Running = running };
+            var st = new ProviderState { Id = "local", Name = L.T("Local models"), Models = models, LocalOffers = offers, Running = running };
             // GPU counters are read here, on the collection thread, and only when a server is active.
             if (running)
             {
@@ -563,6 +573,30 @@ namespace AIMeter
                 result.Add(m);
             }
             foreach (var gone in swapKinds.Keys.Where(k => !swapPorts.Contains(k)).ToList()) swapKinds.Remove(gone);
+            return result;
+        }
+
+        /// <summary>
+        /// Every model llama-swap answers for on its own port, loaded or not: it starts one on the first request for it.
+        /// Its /v1/models lists them without starting any. Text comes from the entry's architecture, which llama-swap
+        /// states for the models it knows to be language models; the others (ComfyUI, a speech service) state none.
+        /// </summary>
+        internal static List<LocalOffer> SwapOffers(int port, string where)
+        {
+            var result = new List<LocalOffer>();
+            var list = JPath.Get(Get(port, "/v1/models"), "data") as IList;
+            if (list == null) return result;
+            foreach (var x in list)
+            {
+                string id = JPath.Str(JPath.Get(x, "id"));
+                if (string.IsNullOrEmpty(id)) continue;
+                var outputs = JPath.Get(x, "architecture.output_modalities") as IList;
+                result.Add(new LocalOffer
+                {
+                    Port = port, Where = where, Server = ServerName("llamaswap"), Model = id, Text = outputs == null ? (bool?)null : outputs.Contains("text"),
+                    Context = (long)(JPath.Num(JPath.Get(x, "context_length")) ?? 0),
+                });
+            }
             return result;
         }
 

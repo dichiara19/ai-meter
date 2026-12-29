@@ -27,14 +27,14 @@
 // Folders of ended jobs are removed a week later, when another job starts.
 
 import { spawn, execFileSync } from "node:child_process";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { createWriteStream, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { canRead, readerFor, shortError, summarise } from "./agents.mjs";
 import { place, ToolError, withMeter } from "./meter.mjs";
-import { checkSignIn, cleanEnvironment, coordinatorOf, environmentFor, knowsPolicy } from "./plan.mjs";
+import { checkSignIn, cleanEnvironment, coordinatorService, environmentFor, knowsPolicy, planAgreedTo, planConsent, plansInPlay } from "./plan.mjs";
 import { keysRevision, managedSecrets, mentions, redact, settledRevision, uncoveredKeyChange, union } from "./secrets.mjs";
 import { shellFor } from "./shell.mjs";
 import { createSnapshot, createWorktree, describeChanges, isInsideWsl, removeSnapshot, repositoryOf, workspaceInsideWsl } from "./workspace.mjs";
@@ -44,6 +44,8 @@ const KEEP_DAYS = 7;
 const ANSWER_LIMIT = 20000;
 export const DEFAULT_TIMEOUT_SECONDS = 1200;
 export const MAXIMUM_TIMEOUT_SECONDS = 7000;   // A lease lasts at most 7200 s, so one claim covers the whole task.
+/** The reasoning efforts a task can ask for, weakest first, as AI Meter names them; a candidate lists those it takes. */
+export const EFFORTS = ["minimal", "low", "medium", "high", "xhigh", "max"];
 export const MAXIMUM_ACTIVE_JOBS = 4;   // Leases pace the services; this bounds the workers and agents on this PC.
 const LINE_LIMIT_CHARACTERS = 4 * 1024 * 1024;
 const EVENTS_LIMIT_BYTES = 64 * 1024 * 1024;
@@ -54,7 +56,9 @@ const OWN_PROCESS_GROUP = process.platform !== "win32";
 export const root = () => process.env.AI_METER_JOBS || join(homedir(), ".aimeter", "jobs");
 const worktrees = () => join(dirname(root()), "worktrees");
 const snapshots = () => join(dirname(root()), "snapshots");
+const requests = () => join(dirname(root()), "requests");
 const folderOf = (id) => join(root(), id);
+const deliveredFile = (id) => join(folderOf(id), "delivered");
 
 export function load(id) {
   if (!/^[a-z0-9-]+$/.test(id || "")) throw new Error("Unknown job: " + id);
@@ -128,49 +132,71 @@ async function settle(id, endedAs = "failed") {
   return view(load(id));
 }
 
-/** Record a job and start its worker. options: task, workspace, mode, client, timeout_seconds and optional pins. */
+/**
+ * Record a job and start its worker. options: task, workspace, mode, client, timeout_seconds and optional pins;
+ * session, the coordinating thread or server id, so that the jobs its coordinator started can be told apart; client_request_id, an
+ * idempotency key: a call that repeats one returns the job the first call started (reused: true) instead of starting
+ * another, and a call that reuses one for a different task is refused.
+ */
 export function start(options) {
   if (!options.task || !options.task.trim()) throw new Error("task is empty.");
   if (!options.workspace || !existsSync(options.workspace)) throw new Error("workspace must be an existing folder: " + options.workspace);
   const mode = options.mode || "read_only";
   if (mode !== "read_only" && mode !== "modify") throw new Error("mode must be read_only or modify.");
+  if (options.effort && !EFFORTS.includes(options.effort)) throw new Error("effort must be one of " + EFFORTS.join(", ") + ".");
+  const key = options.client_request_id ?? null;
+  if (key !== null && (typeof key !== "string" || !key.trim() || key.length > 256)) throw new Error("client_request_id must be a non-empty string of at most 256 characters.");
   const repository = repositoryOf(options.workspace);
   // Judged on the repository's root and the workspace's real path too, so that "." or a mapped drive in a WSL share is
   // recognised however the caller spells it (the managed Pi works on Windows folders only).
   const insideWsl = workspaceInsideWsl(options.workspace, { top: repository });
   const timeout = Math.min(Math.max(Number(options.timeout_seconds) || DEFAULT_TIMEOUT_SECONDS, 5), MAXIMUM_TIMEOUT_SECONDS);
+  const from = place();
+  const request = {
+    workspace: options.workspace,
+    mode,
+    timeout_seconds: timeout,
+    wanted: {
+      ...pick(options, ["service", "model", "effort", "runtime", "where", "distro", "min_context", "cost_policy"]),
+      // true: only AI Meter's managed Pi (ADR 0004); false: only agents the user installed.
+      ...(options.managed === undefined || options.managed === null || options.managed === "" ? {} : { managed: options.managed === true || options.managed === "true" }),
+    },
+    allow_best_effort: options.allow_best_effort === true || options.allow_best_effort === "true",
+    allow_free_tier: options.allow_free_tier === true || options.allow_free_tier === "true",
+    allow_plan: planConsent(options.allow_plan),
+    // The service the coordinator runs on: AI Meter never offers its own plan. Said by the coordinator, or known from
+    // the client that started the plugin (Claude Code, Codex).
+    coordinator: coordinatorService(options.coordinator, options.client),
+  };
+  // What makes two calls the same task: everything the job is made from, the task text included.
+  const fingerprint = key === null ? null : createHash("sha256").update(JSON.stringify({ task: options.task, ...request })).digest("hex");
+  const earlier = key === null ? null : requested(key, fingerprint);
+  if (earlier) return earlier;
 
   prune();
   const active = list(Infinity).filter((job) => !ENDED.has(job.status)).length;
   if (active >= MAXIMUM_ACTIVE_JOBS) throw new Error(`${active} delegated tasks are still running, the most this plugin runs at once. Wait for one to end, or cancel one.`);
 
   const id = "j" + Date.now().toString(36) + randomBytes(2).toString("hex");
+  if (key !== null) {
+    // Claimed before the job exists, with an exclusive create, so that two calls racing with one key start one job.
+    const raced = claimRequest(key, fingerprint, id);
+    if (raced) return raced;
+  }
   mkdirSync(folderOf(id), { recursive: true });
   writeFileSync(join(folderOf(id), "task.txt"), options.task);
-  const from = place();
   const job = {
     id,
     status: "queued",
     created_at: new Date().toISOString(),
     client: options.client || "unknown",
+    ...(options.session ? { session: options.session } : {}),
+    ...(key === null ? {} : { client_request_id: key }),
     from,
     // An agent in another WSL distribution cannot be started from this one (choose skips it).
     ...(from === "wsl" && process.env.WSL_DISTRO_NAME ? { from_distro: process.env.WSL_DISTRO_NAME } : {}),
-    workspace: options.workspace,
     ...(insideWsl ? { inside_wsl: true } : {}),
-    mode,
-    timeout_seconds: timeout,
-    wanted: {
-      ...pick(options, ["service", "model", "runtime", "where", "distro", "min_context", "cost_policy"]),
-      // true: only AI Meter's managed Pi (ADR 0004); false: only agents the user installed.
-      ...(options.managed === undefined || options.managed === null || options.managed === "" ? {} : { managed: options.managed === true || options.managed === "true" }),
-    },
-    allow_best_effort: options.allow_best_effort === true || options.allow_best_effort === "true",
-    allow_free_tier: options.allow_free_tier === true || options.allow_free_tier === "true",
-    allow_plan: options.allow_plan === true || options.allow_plan === "true",
-    // The service the coordinator runs on: AI Meter never offers its own plan. Said by the coordinator, or known from
-    // the client that started the plugin (Claude Code, Codex).
-    coordinator: options.coordinator || coordinatorOf(options.client) || null,
+    ...request,
     skipped: [],
   };
   save(job);
@@ -190,6 +216,104 @@ export function list(limit = 20) {
     .map((name) => view(load(name)))
     .sort((a, b) => b.created_at.localeCompare(a.created_at))
     .slice(0, limit);
+}
+
+const requestFile = (key) => join(requests(), createHash("sha256").update(key).digest("hex") + ".json");
+
+/**
+ * The job an earlier call with this idempotency key started, marked reused, or null when the key is new. A claim whose
+ * job has not appeared yet belongs to a call still starting it: it is waited for a few seconds and never taken over
+ * while the process that made it lives, since that call may still publish its job (a second start would run the task
+ * twice). Only a claim whose owner has exited without publishing is given up, so the key can be used again, and only one
+ * of the calls that find it so may remove it (giveUp): another could otherwise remove the claim made in its place.
+ * Throws when the key was used for a different task, or when its owner is still starting the job.
+ */
+function requested(key, fingerprint) {
+  const file = requestFile(key);
+  let claim = null;
+  for (let attempt = 0; attempt < 25; attempt++) {
+    if (!existsSync(file)) return null;
+    claim = null;
+    try {
+      claim = JSON.parse(readFileSync(file, "utf8"));
+    } catch {
+      // Being written by a call racing this one.
+    }
+    if (claim && claim.fingerprint !== fingerprint) throw new Error(`client_request_id "${key}" was used for a different task (job ${claim.job_id}). A new task needs a new key.`);
+    if (claim && existsSync(join(folderOf(claim.job_id), "job.json"))) return { ...view(load(claim.job_id)), reused: true };
+    sleepSync(200);
+  }
+  // A claim never readable is one whose writer died mid-write only once it is old; until then it may still be written.
+  const written = statSync(file, { throwIfNoEntry: false })?.mtimeMs;
+  if (written === undefined) return null;
+  const abandoned = claim ? !alive(claim.owner_pid) : Date.now() - written > 60000;
+  // An owner that has exited publishes nothing more: a job seen now is the last word.
+  if (abandoned && claim && existsSync(join(folderOf(claim.job_id), "job.json"))) return { ...view(load(claim.job_id)), reused: true };
+  if (!abandoned || !giveUp(file, claim ? claim.job_id : "unreadable-" + Math.trunc(written))) {
+    throw new Error(`client_request_id "${key}" belongs to a call that is still starting its job. Try again with the same key.`);
+  }
+  return null;
+}
+
+/**
+ * Remove an abandoned claim, once: the exclusive create of a mark named after that claim picks the call that may. False
+ * for the others, whose copy of the claim is out of date by the time they could act on it. The marks go with the claims (prune).
+ */
+function giveUp(file, claimed) {
+  try {
+    writeFileSync(file + "." + claimed + ".abandoned", String(process.pid), { flag: "wx" });
+  } catch (error) {
+    if (error.code === "EEXIST") return false;
+    throw error;
+  }
+  rmSync(file, { force: true });
+  return true;
+}
+
+/** Claim an idempotency key for job id. null once claimed; the earlier job when another call holds the key. */
+function claimRequest(key, fingerprint, id) {
+  mkdirSync(requests(), { recursive: true });
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      writeFileSync(requestFile(key), JSON.stringify({ job_id: id, fingerprint, owner_pid: process.pid }), { flag: "wx" });
+      return null;
+    } catch (error) {
+      if (error.code !== "EEXIST") throw error;
+    }
+    const earlier = requested(key, fingerprint);
+    if (earlier) return earlier;
+  }
+  throw new Error(`client_request_id "${key}" is being used by another call. Try again.`);
+}
+
+/** Record that a job's ended report reached the coordinator. A file of its own: the worker may still save job.json. */
+export function markDelivered(id) {
+  if (!existsSync(deliveredFile(id))) writeFileSync(deliveredFile(id), new Date().toISOString());
+}
+
+/** Whether a job's ended report reached the coordinator. */
+export const isDelivered = (id) => existsSync(deliveredFile(id));
+
+/** Unread ends in one session, newest first. A Stop hook can also remind the coordinator of running jobs. */
+export function undelivered(session, { includeRunning = false } = {}) {
+  if (!session) return [];
+  return list(Infinity).filter((job) => job.session === session && (includeRunning || ENDED.has(job.status)) && !isDelivered(job.id));
+}
+
+export const hasEnded = (job) => ENDED.has(job.status);
+
+/**
+ * Wait up to waitSeconds for any of these jobs to end, then return them all, settled as wait() does. Each id is
+ * checked once before waiting, so an unknown id fails at once.
+ */
+export async function waitAny(ids, waitSeconds = 0) {
+  const deadline = Date.now() + Math.max(0, waitSeconds) * 1000;
+  let found = await Promise.all(ids.map((id) => settle(id)));
+  while (!found.some(hasEnded) && Date.now() < deadline) {
+    await sleep(500);
+    found = await Promise.all(ids.map((id) => settle(id)));
+  }
+  return found;
 }
 
 /** Wait up to waitSeconds for a job to end, then return it. A job whose worker died is settled here. */
@@ -299,13 +423,17 @@ async function choose(job, signal) {
       ...(job.allow_plan ? { include_plan: true } : {}),
       ...(job.coordinator ? { coordinator: job.coordinator } : {}),
     });
+    // Another plan than the one the user agreed to is not a candidate, even when theirs cannot take the task.
+    const agreed = planAgreedTo(job.allow_plan, found);
     const matches = (c) =>
-      (!wanted.model || c.model === wanted.model) && (!wanted.runtime || c.runtime.name === wanted.runtime) && (!wanted.where || c.runtime.where === wanted.where) &&
+      (c.billing !== "included_in_plan" || c.service === agreed) && (!wanted.model || c.model === wanted.model) && (!wanted.runtime || c.runtime.name === wanted.runtime) && (!wanted.where || c.runtime.where === wanted.where) &&
       (!wanted.distro || c.runtime.distro === wanted.distro) && (wanted.managed === undefined || Boolean(c.runtime.managed) === wanted.managed);
-    const candidates = [
+    const matching = [
       ...found.candidates.filter(matches),
       ...(job.allow_best_effort ? (found.best_effort || []).filter(matches).map((c) => ({ ...c, bestEffort: true })) : []),
     ];
+    // Agents replace an effort their model does not take without a word, so only candidates that list it are tried.
+    const candidates = wanted.effort ? matching.filter((c) => c.efforts?.includes(wanted.effort)) : matching;
     const refusedPools = new Set();
 
     for (const c of candidates) {
@@ -333,7 +461,7 @@ async function choose(job, signal) {
       const coordinator = onPlan && job.coordinator ? { coordinator: job.coordinator } : {};
       let plan;
       try {
-        plan = await meter.call("describe_dispatch", { ...which, mode: job.mode, workspace: folder, from: job.from, ...coordinator });
+        plan = await meter.call("describe_dispatch", { ...which, mode: job.mode, workspace: folder, from: job.from, ...pick(wanted, ["effort"]), ...coordinator });
       } catch (error) {
         if (!(error instanceof ToolError)) throw error;
         job.skipped.push({ ...which, reason: error.message });
@@ -382,11 +510,19 @@ async function choose(job, signal) {
       }
       // managed: true names the managed copy in the claim too: AI Meter takes a call without it for the user's own agent.
       const lease = await meter.call("claim_capacity", {
-        service: c.service, model: c.model, runtime: c.runtime.name, ...(which.managed ? { managed: true } : {}), client: job.client, ttl_seconds: job.timeout_seconds + 120, ...coordinator,
+        service: c.service, model: c.model, runtime: c.runtime.name, where: which.where, ...pick(which, ["distro"]), ...(which.managed ? { managed: true } : {}),
+        client: job.client, ttl_seconds: job.timeout_seconds + 120, ...coordinator,
       });
       if (lease.refused) {
         refusedPools.add(c.pool);
         job.skipped.push({ ...which, reason: "pool " + c.pool + " has no room: " + (lease.headroom?.blocking?.reason || "full") });
+        continue;
+      }
+      // The slot must be the one the agent will use: a local model's pool is its server, and the same model id can be
+      // served on another port to an agent in another place or distribution.
+      if (lease.pool && plan.pool && lease.pool !== plan.pool) {
+        await meter.call("release_capacity", { lease_id: lease.lease_id, outcome: "cancelled", requests: 0 });
+        job.skipped.push({ ...which, reason: "AI Meter leased pool " + lease.pool + " for a dispatch on pool " + plan.pool });
         continue;
       }
       // A free-tier model is priced: without a budget to stop at, the agent's first request would end the task.
@@ -397,7 +533,9 @@ async function choose(job, signal) {
       }
       if (lease.budget) job.budget = lease.budget;
       if (lease.plan) job.plan = lease.plan;   // The plan's windows when the lease was taken: where the task draws from.
-      job.candidate = { ...which, pool: c.pool, ...(c.bestEffort ? { best_effort: true } : {}), ...(onPlan ? { billing: "included_in_plan" } : {}) };
+      // A free pool's room before the task (before is null when its service reports no count); a local model draws on none.
+      if (lease.headroom) job.room = { pool: lease.pool, before: roomOf(lease.headroom) };
+      job.candidate = { ...which, ...pick(wanted, ["effort"]), pool: c.pool, ...(c.bestEffort ? { best_effort: true } : {}), ...(c.billing ? { billing: c.billing } : {}) };
       if (c.estimated) job.estimated = c.estimated;
       job.lease_id = lease.lease_id;
       const warnings = [...new Set([...(c.warnings || []), ...(plan.warnings || [])])];
@@ -407,7 +545,12 @@ async function choose(job, signal) {
     }
 
     job.status = "failed";
-    job.error = candidates.length ? "No candidate could be started; see skipped." : "No free candidate matches this task; see excluded.";
+    job.error = candidates.length ? "No candidate could be started; see skipped." : matching.length ? noEffort(wanted.effort, matching) : "No free candidate matches this task; see excluded.";
+    const inPlay = plansInPlay(found);
+    if (job.allow_plan === true && inPlay.length > 1) job.error += " allow_plan does not say which plan the user agreed to, so none was used: name it (" + inPlay.join(" or ") + ").";
+    const offered = (found.plans || []).filter((p) => (p.status === "needs_agreement" || p.status === "ready") && p.service !== agreed).map((p) => p.service);
+    if (offered.length) job.error += " With the user's agreement, named in allow_plan, it could run on a subscription plan with room: " + offered.join(", ") + "; see plans.";
+    if (found.plans) job.plans = found.plans;
     if (!job.allow_best_effort && found.best_effort_available) job.best_effort_available = found.best_effort_available;
     job.excluded = found.excluded;
     job.runtimes = found.runtimes;
@@ -558,12 +701,16 @@ async function runAgent(job, chosen, task, signal, guard) {
     summary.answer_truncated = true;
   }
   job.exit_code = exitCode;
+  const agentEndedAt = Date.now();
   if (guard.withheld) {
     job.summary = withheldSummary(summary);
     if (job.worktree) job.worktree = { ...job.worktree, withheld: true };
     job.warnings = [...new Set([...(job.warnings || []), "managed_key_check_failed"])];
   } else {
     job.summary = summary;
+    // Some models answer without opening a file, or say that they cannot (gpt-6-luna in Codex's read-only sandbox,
+    // 2026-12-29), and the agent still ends normally.
+    if (summary.outcome === "completed" && !summary.activity) job.warnings = [...new Set([...(job.warnings || []), "agent_used_no_tools"])];
     if (job.worktree) job.worktree = describeChanges(job.worktree);
   }
   try {
@@ -578,8 +725,9 @@ async function runAgent(job, chosen, task, signal, guard) {
   } catch (error) {
     job.release_error = error.message;
   }
-  // The room a plan task left: Claude Code reports it in its own events; otherwise AI Meter reads the plan again.
-  if (job.candidate?.billing === "included_in_plan") job.plan_after = summary.plan_after || (await planWindowsNow(job.candidate.service));
+  // Claude Code reports the room its plan has left in its own events; otherwise AI Meter reads the service again.
+  if (summary.plan_after) job.plan_after = summary.plan_after;
+  else await readRoomAfter(job, summary.outcome, agentEndedAt);
   job.status = summary.outcome;
   if (summary.outcome !== "completed") job.error = summary.error;
   if (guard.withheld) job.error = withheldError(guard.withheld);
@@ -634,23 +782,61 @@ async function removeSnapshotPatiently(snapshot) {
 }
 
 /**
- * A plan's 5-hour and weekly windows as AI Meter reads them now (get_limits with a fresh reading), or null when they
- * cannot be read. They include anything else the account used meanwhile, on any app or PC. AI Meter does not read a
- * service more often than its minimum interval (Codex: every few minutes), so read_at says how new the reading is: one
- * older than the task shows the room before it.
+ * Record the room the task left (job.plan_after or job.room.after), from a fresh reading by AI Meter (get_limits), when
+ * the room before it is known. It includes anything else the account used meanwhile, on any app or PC. AI Meter does
+ * not read a service more often than its minimum interval, so the reading can be older than the task's end and miss its
+ * use: read_at says how new it is, and job.room_read_early that it is older. Not for a cancelled task, whose coordinator
+ * is waiting for the cancellation. A reading that fails leaves the room after unknown, never the job failed.
  */
-async function planWindowsNow(service) {
+async function readRoomAfter(job, outcome, agentEndedAt) {
+  const onPlan = job.candidate.billing === "included_in_plan";
+  if (outcome === "cancelled" || !(onPlan ? job.plan?.windows : job.room?.before)) return;
+  let entry;
   try {
+    const { service } = job.candidate;
     const found = await withMeter((meter) => meter.call("get_limits", { service, refresh: true }));
-    const entry = (found.services || []).find((s) => s.service === service || s.id === service);
-    const windows = (entry?.limits || []).filter((l) => (l.kind === "5h" || l.kind === "7d") && typeof l.remaining_percent === "number");
-    if (!windows.length) return null;
-    return windows.map((l) => ({
-      window: l.kind, remaining_percent: l.remaining_percent, ...(l.resets_at ? { resets_at: l.resets_at } : {}), source: "ai_meter", ...(entry.read_at ? { read_at: entry.read_at } : {}),
-    }));
+    entry = (found.services || []).find((s) => s.service === service || s.id === service);
   } catch {
-    return null;
+    return;
   }
+  if (!entry) return;
+  const readAt = entry.read_at ? { read_at: entry.read_at } : {};
+  if (onPlan) {
+    const windows = windowsAfter(job.plan.windows, entry.limits || []);
+    if (!windows.length) return;
+    job.plan_after = windows.map((w) => ({ ...w, source: "ai_meter", ...readAt }));
+  } else {
+    const after = roomOf((entry.free_pools || []).find((p) => p.pool === job.room.pool));
+    if (!after) return;
+    job.room.after = { ...after, ...readAt };
+  }
+  // Times are given to the second.
+  if (entry.read_at && Date.parse(entry.read_at) < Math.floor(agentEndedAt / 1000) * 1000) job.room_read_early = true;
+}
+
+/**
+ * The windows a plan task drew on, as limits states them now: each by its length and the models it covers, since a plan
+ * can have a window per model group (Antigravity) or model (Claude's Opus) and another group's says nothing about this
+ * task. used_percent is the window's own; remaining_percent can be capped by a tighter one. An AI Meter from before
+ * window and models existed names its main windows in kind.
+ */
+function windowsAfter(before, limits) {
+  const lengthOf = (limit) => limit.window ?? (limit.kind === "5h" || limit.kind === "7d" ? limit.kind : null);
+  return before.flatMap((w) => {
+    const now = limits.find((l) => lengthOf(l) === w.window && (l.models ?? null) === (w.models ?? null) && typeof l.used_percent === "number");
+    if (!now) return [];
+    return [{ ...pick(w, ["window", "models"]), remaining_percent: Math.round((100 - now.used_percent) * 10) / 10, ...pick(now, ["resets_at"]) }];
+  });
+}
+
+/** What a pool has left, from its headroom: the share and count of its tightest limit, and a free tier's budget. Null when no count is known. */
+function roomOf(headroom) {
+  if (typeof headroom?.remaining_share !== "number") return null;
+  const { budget } = headroom;
+  return {
+    ...pick(headroom, ["remaining_share", "binding_limit", "remaining", "limit"]),
+    ...(budget ? pick(budget, ["spendable", "unit"]) : {}),
+  };
 }
 
 function release(leaseId, outcome) {
@@ -719,6 +905,23 @@ function prune() {
       // Not a job folder, or one being written.
     }
   }
+  // Idempotency keys last as long as the jobs they name.
+  if (!existsSync(requests())) return;
+  for (const name of readdirSync(requests())) {
+    try {
+      if (statSync(join(requests(), name)).mtimeMs < limit) rmSync(join(requests(), name), { force: true });
+    } catch {
+      // Removed meanwhile.
+    }
+  }
+}
+
+/** Why no candidate was tried although some match: none of them takes the effort asked for. */
+function noEffort(effort, matching) {
+  const offered = EFFORTS.filter((level) => matching.some((c) => c.efforts?.includes(level)));
+  return offered.length
+    ? `No candidate that matches this task takes effort ${effort}; those that do take a choice offer ${offered.join(", ")}. See efforts in delegate_candidates.`
+    : `No candidate that matches this task takes a choice of effort. Leave effort out to use the agent's own default.`;
 }
 
 function pick(source, keys) {
@@ -728,3 +931,6 @@ function pick(source, keys) {
 }
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** A short synchronous pause, for start(), which stays synchronous: only while another call is writing a key. */
+const sleepSync = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);

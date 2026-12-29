@@ -22,7 +22,7 @@ const POSIX_KEEP = ["HOME", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "LC_CT
  * Variables that could make an agent bill an API instead of a plan, or tie it to the coordinator's session. They are
  * never kept, even when the agent's description or the keep lists above name them: a second line of defence.
  */
-const NEVER = /^(ANTHROPIC_|CLAUDE_CODE_|CLAUDECODE$|CLAUDE_CONFIG_DIR$|OPENAI_|CODEX_|AZURE_|AWS_|GOOGLE_|GEMINI_|VERTEX|BEDROCK|OPENROUTER_|LITELLM_|HTTPS?_PROXY$|ALL_PROXY$|NODE_OPTIONS$|WSLENV$)/i;
+const NEVER = /^(ANTHROPIC_|CLAUDE_CODE_|CLAUDECODE$|CLAUDE_CONFIG_DIR$|OPENAI_|CODEX_|AZURE_|AWS_|GOOGLE_|GEMINI_|AGY_|VERTEX|BEDROCK|OPENROUTER_|LITELLM_|HTTPS?_PROXY$|ALL_PROXY$|NODE_OPTIONS$|WSLENV$)/i;
 
 /**
  * The environment a plan agent starts with: the variables of the keep list found in base (this process's
@@ -108,7 +108,9 @@ export function checkSignIn(check, env, timeoutMs = 30000) {
     child.stdout.setEncoding("utf8").on("data", (chunk) => (out = (out + chunk).slice(-65536)));
     child.stderr.setEncoding("utf8").on("data", (chunk) => (err = (err + chunk).slice(-65536)));
     child.on("error", (error) => finish({ ok: false, reason: "the sign-in check could not start: " + error.message }));
-    child.on("close", () => finish(judge(check, out, err)));
+    // A status command that failed says nothing about the sign-in, whatever it printed: an error can quote the very text looked for.
+    child.on("close", (code, killedBy) => finish(code === 0 ? judge(check, out, err)
+      : { ok: false, reason: "the sign-in check failed (" + (killedBy ? "stopped by " + killedBy : "exit code " + code) + "): the agent may not be signed in to its plan, so it was not started" }));
   });
 }
 
@@ -130,11 +132,53 @@ export function judge(check, stdout, stderr) {
 
 /**
  * The service a coordinator runs on, from the client name it gave the plugin's MCP server: Claude Code runs on the
- * Claude plan, Codex on the ChatGPT one (service openai). Null when the client is not one of them.
+ * Claude plan, Codex on the ChatGPT one (service openai), Antigravity CLI on Google Antigravity (service antigravity).
+ * Null when the client is not one of them.
  */
 export function coordinatorOf(client) {
-  const name = String(client || "").toLowerCase();
+  const name = String(client || "").trim().toLowerCase();
   if (name.startsWith("claude")) return "claude";
-  if (name.includes("codex")) return "openai";
+  if (name.includes("codex") || name.includes("chatgpt") || name === "openai") return "openai";
+  if (name.includes("antigravity") || name.includes("agy")) return "antigravity";
   return null;
+}
+
+/** The service a name stands for: its id, or a name of its agent or plan ("Codex" and "chatgpt" for openai). Null when empty. */
+export const serviceNamed = (name) => coordinatorOf(name) || String(name || "").trim().toLowerCase() || null;
+
+/** The coordinator's service: the one it named, or else the one its client runs on. Null when neither says. */
+export const coordinatorService = (named, client) => serviceNamed(named) || coordinatorOf(client);
+
+/**
+ * What allow_plan says the user agreed to: false, the service of the plan they agreed to, or true, which names none
+ * (planAgreedTo decides whether it is enough).
+ */
+export function planConsent(value) {
+  const text = String(value ?? "").trim().toLowerCase();
+  if (text === "" || text === "false") return false;
+  return text === "true" ? true : serviceNamed(text);
+}
+
+/** Why a plan could not have been the one the user agreed to: it is not theirs to use for a task. */
+const NEVER_AGREED = new Set(["plan_off_in_settings", "same_plan_as_coordinator", "coordinator_unknown"]);
+
+/**
+ * The plans the user could have been asked about, from list_candidates: those with an agent here that they allowed in
+ * Settings, whatever room each has now. An AI Meter that does not report plans is judged by the plans it offers.
+ */
+export function plansInPlay(found) {
+  const services = found.plans
+    ? found.plans.filter((p) => p.places?.length && !NEVER_AGREED.has(p.reason)).map((p) => p.service)
+    : (found.candidates || []).filter((c) => c.billing === "included_in_plan").map((c) => c.service);
+  return [...new Set(services)];
+}
+
+/**
+ * The one plan a task may draw on, or null. The user agrees to a plan, not to plans: a task never goes to another one
+ * because theirs has no room, its sign-in fails or its order changed. true is enough only when a single plan is in play.
+ */
+export function planAgreedTo(consent, found) {
+  if (typeof consent === "string") return consent;
+  const inPlay = consent ? plansInPlay(found) : [];
+  return inPlay.length === 1 ? inPlay[0] : null;
 }

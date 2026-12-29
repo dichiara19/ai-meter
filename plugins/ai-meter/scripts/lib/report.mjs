@@ -26,7 +26,10 @@ export function brief(job) {
 export function full(job, jobsFolder) {
   const report = { ...brief(job), workspace: job.workspace, client: job.client, from: job.from, timeout_seconds: job.timeout_seconds };
   if (job.coordinator) report.coordinator = job.coordinator;
+  if (job.client_request_id) report.client_request_id = job.client_request_id;
+  if (job.reused) report.reused = true;   // An earlier call with the same client_request_id started this job.
   if (job.plan) report.plan = drewFrom(job);
+  if (job.room) report.room = poolRoom(job);
   if (job.summary) {
     const { answer, answer_truncated, activity, plan_after, ...counters } = job.summary;
     report.answer = answer;
@@ -43,6 +46,7 @@ export function full(job, jobsFolder) {
   if (job.snapshot?.left_behind) report.snapshot_left_behind = job.snapshot.path;
   if (job.skipped?.length) report.skipped = job.skipped;
   if (job.excluded) report.excluded = shortenExcluded(job.excluded);
+  if (job.plans) report.plans = job.plans;
   if (job.runtimes) report.runtimes = job.runtimes;
   // A job saves runtimes only when no candidate could run: then the user may have a step to take. So may a job that
   // ran and whose key Cloudflare refused.
@@ -60,25 +64,42 @@ export function full(job, jobsFolder) {
  * Where a plan task drew from (ADR 0003): the plan, the window that bound it and every window with the room left before
  * the task (when its lease was taken), the user's reserve and the reset, and, once it ended, the room after it, from
  * the agent's own events (Claude Code) or a fresh reading by AI Meter. The room after counts everything the account did
- * meanwhile, on any app or PC, so the difference is not this task's alone.
+ * meanwhile, on any app or PC, so the difference is not this task's alone. Only the windows the task's model draws on.
+ * The note says "not billed" only of a task that completed without a sign of billed usage.
  */
 function drewFrom(job) {
   const plan = job.plan;
+  const billed = job.summary?.billed || job.summary?.paid_request;
+  const cost = billed ? "The agent showed usage billed past the " + plan.service + " plan, and was stopped: see counters.billed and error."
+    : "Drawn from the " + plan.service + " plan's windows" + (job.status === "completed" ? ", not billed." : ".");
   return {
     service: plan.service,
     window: plan.binding_window,
     before: plan.windows,
     ...(job.plan_after ? { after: job.plan_after } : {}),
-    note: "Drawn from the " + plan.service + " plan's windows, not billed. The room after includes anything else this account used meanwhile.",
+    note: cost + " The room after includes anything else this account used meanwhile." + readEarly(job),
   };
 }
+
+/**
+ * The room of the free pool a task drew on, before it (when its lease was taken) and after it: the tightest limit the
+ * service reports a count for (binding_limit, remaining out of limit) and, for a free tier, what is spendable.
+ */
+function poolRoom(job) {
+  const { pool, before, after } = job.room;
+  if (!before) return { pool, before: null, note: "The service does not report how much of this free pool is left." };
+  return { pool, before, ...(after ? { after } : {}), note: "The room after includes anything else this account used meanwhile." + readEarly(job) };
+}
+
+const readEarly = (job) => (job.room_read_early ? " AI Meter's latest reading is older than the end of this task, so the room after may not count it." : "");
 
 /**
  * list_candidates, without the per-model limit details the coordinator does not need to choose. Each candidate keeps
  * its context window and reply size, so the coordinator can pin a model by hand, and AI Meter's reason for its place
  * in the order (why). runtimes keeps runtimes.unsupported (from AI Meter's agent table), with a sentence to show for
  * each agent that cannot be used. A warning that every candidate of a pool carries is given once, on that pool in
- * pools, instead of on each candidate.
+ * pools, instead of on each candidate. plans says how every subscription plan stands, asked for or not, so that the
+ * coordinator can always tell the user what room there is.
  */
 export function candidates(found) {
   const all = [...found.candidates, ...(found.best_effort || [])];
@@ -99,8 +120,10 @@ export function candidates(found) {
       pool: c.pool,
       context_tokens: c.limits?.per_request?.context_tokens?.value ?? c.estimated?.context_tokens ?? null,
       max_output_tokens: c.limits?.per_request?.max_output_tokens?.value ?? c.estimated?.max_output_tokens ?? null,
+      ...(c.efforts ? { efforts: c.efforts } : {}),
       ...(c.rank?.why ? { why: c.rank.why } : {}),
       ...(c.billing ? { billing: c.billing } : {}),
+      ...(c.local ? { local: { server: c.local.server, unverified: c.local.unverified } } : {}),
       ...(c.plan ? { plan: { windows: c.plan.windows, binding_window: c.plan.binding_window, expiring: c.plan.expiring } } : {}),
       ...(warnings.length ? { warnings } : {}),
       ...(c.estimated ? { estimated: c.estimated } : {}),
@@ -112,6 +135,7 @@ export function candidates(found) {
     ...(found.best_effort ? { best_effort: found.best_effort.map(brief) } : {}),
     ...(found.best_effort_available ? { best_effort_available: found.best_effort_available } : {}),
     pools,
+    ...(found.plans ? { plans: found.plans } : {}),
     excluded: shortenExcluded(found.excluded),
     runtimes: found.runtimes,
     ...(step ? { next_step: step } : {}),
@@ -199,4 +223,138 @@ function sharedWarnings(candidates) {
 function secondsBetween(start, end) {
   const seconds = (Date.parse(end) - Date.parse(start)) / 1000;
   return Number.isFinite(seconds) ? Math.round(seconds * 10) / 10 : null;
+}
+
+const jsonBytes = (value) => Buffer.byteLength(JSON.stringify(value), "utf8");
+
+/** Fields of a job report a coordinator needs to act on, whatever else is cut. */
+const ESSENTIAL = ["job_id", "status", "mode", "candidate", "created_at", "ended_at", "duration_seconds", "error", "next", "wait_command", "reused", "client_request_id", "counters", "plan", "room", "next_step", "logs"];
+
+/** A modify task's worktree in a few fields: where it is and the commands to review or discard it, with counts for the rest. */
+function shortWorktree(worktree) {
+  if (!worktree || typeof worktree !== "object") return worktree;
+  const { files, commits, diff_stat, ...rest } = worktree;
+  return {
+    ...rest,
+    ...(Array.isArray(files) ? { files: files.slice(0, 20), ...(files.length > 20 ? { more_files_left_out: files.length - 20 } : {}) } : {}),
+    ...(Array.isArray(commits) ? { commits_count: commits.length } : {}),
+    ...(typeof diff_stat === "string" ? { diff_stat: diff_stat.split("\n").slice(-1)[0] } : {}),
+  };
+}
+
+/** A job report cut to what fits in limitBytes: verbose parts go first, then the answer is trimmed to the room left. */
+function fitReport(report, limitBytes) {
+  const out = { ...report };
+  const fits = () => jsonBytes(out) <= limitBytes;
+  for (const key of ["notes", "excluded", "runtimes", "estimated", "budget", "secret_files_left_out", "plans"]) {
+    if (fits()) return out;
+    if (out[key] !== undefined) {
+      delete out[key];
+      out.result_truncated = true;
+    }
+  }
+  if (!fits() && Array.isArray(out.skipped)) {
+    out.skipped_count = out.skipped.length;
+    delete out.skipped;
+    out.result_truncated = true;
+  }
+  if (!fits() && out.activity) {
+    out.activity = { tool_calls: out.activity.tool_calls, failed_calls: out.activity.failed_calls, files_written: (out.activity.files_written || []).slice(0, 20), activity_truncated: true };
+    out.result_truncated = true;
+  }
+  if (!fits() && out.worktree) {
+    out.worktree = shortWorktree(out.worktree);
+    out.result_truncated = true;
+  }
+  if (!fits() && typeof out.answer === "string") {
+    out.result_truncated = true;
+    out.answer_truncated = true;
+    out.answer = trimToBytes(out.answer, Math.max(0, limitBytes - jsonBytes({ ...out, answer: "" }) - 16));
+  }
+  if (fits()) return out;
+  // Still too large: only the essential fields, the worktree's location and commands, and as much answer as fits.
+  const minimal = { result_truncated: true };
+  for (const key of ESSENTIAL) if (out[key] !== undefined) minimal[key] = out[key];
+  if (out.worktree) minimal.worktree = { path: out.worktree.path, branch: out.worktree.branch, review: out.worktree.review, discard: out.worktree.discard };
+  if (typeof minimal.error === "string") minimal.error = trimToBytes(minimal.error, 600);
+  if (typeof out.answer === "string") {
+    minimal.answer_truncated = true;
+    minimal.answer = trimToBytes(out.answer, Math.max(0, limitBytes - jsonBytes({ ...minimal, answer: "" }) - 16));
+  }
+  return minimal;
+}
+
+/**
+ * Shorten an MCP tool result so its compact JSON stays within limitBytes, for hosts that cap inline MCP results
+ * (Antigravity CLI cuts inline results near 10 KB, so the server targets 8 KB). Each report keeps the fields a
+ * coordinator acts on and as much of its answer as fits; what was cut is marked (result_truncated), and the full report
+ * stays in job.json beside logs.events. The result is guaranteed to fit, down to a last resort of ids and statuses.
+ */
+export function fitLimit(result, limitBytes = 8000) {
+  if (!result || typeof result !== "object" || jsonBytes(result) <= limitBytes) return result;
+  let out = structuredClone(result);
+  const fits = () => jsonBytes(out) <= limitBytes;
+  const note = "Shortened to fit the client's inline limit; the full report is in job.json beside logs.events.";
+
+  if (Array.isArray(out.ended_jobs) && !fits()) {
+    out.ended_jobs = out.ended_jobs.map(({ job_id, status }) => ({ job_id, status }));
+  }
+  if (typeof out.job_id === "string" && !fits()) {
+    // The room left beside the list of other ended jobs, which stays outside the report being cut.
+    const { ended_jobs, ended_jobs_note, ...own } = out;
+    const beside = ended_jobs ? { ended_jobs, ended_jobs_note } : {};
+    // Room is kept for the note that says where the full report is.
+    out = { ...fitReport(own, Math.max(1000, limitBytes - jsonBytes(beside) - jsonBytes({ full_report_note: note }))), ...beside };
+    if (out.result_truncated) out.full_report_note = note;
+  }
+  if (Array.isArray(out.ended) && out.ended.length && !fits()) {
+    // Each ended job gets an equal share of the room, its answer included.
+    const rest = jsonBytes({ ...out, ended: [] });
+    const share = Math.max(600, Math.floor((limitBytes - rest - jsonBytes({ full_report_note: note, result_truncated: true })) / out.ended.length) - 8);
+    out.ended = out.ended.map((item) => (item && typeof item === "object" ? fitReport(item, share) : item));
+    out.result_truncated = true;
+    out.full_report_note = note;
+  }
+  if (Array.isArray(out.candidates) && !fits()) {
+    for (const list of [out.candidates, out.best_effort]) if (Array.isArray(list)) for (const item of list) delete item.why;
+    for (const key of ["best_effort", "candidates"]) {
+      if (fits() || !Array.isArray(out[key])) continue;
+      const total = out[key].length;
+      while (out[key].length > 1 && !fits()) out[key].pop();
+      if (out[key].length < total) {
+        out[key + "_truncated"] = total - out[key].length;
+        out.result_truncated = true;
+      }
+    }
+  }
+  if (!fits() && Array.isArray(out.excluded)) {
+    out.excluded = out.excluded.map(({ models, ...rest }) => rest);
+    out.result_truncated = true;
+  }
+  if (!fits() && Array.isArray(out.plans)) {
+    // The room, the reset and the status are what the user must always be able to hear; the rest can go.
+    out.plans = out.plans.map(({ models, places, ...rest }) => rest);
+    out.result_truncated = true;
+  }
+  if (fits()) return out;
+  // Last resort: ids and statuses only, never more than the limit.
+  const brief = (item) => (item && typeof item === "object" ? { job_id: item.job_id, status: item.status } : item);
+  const last = { result_truncated: true, full_report_note: note };
+  for (const key of ["job_id", "status", "next", "wait_command"]) if (out[key] !== undefined) last[key] = out[key];
+  for (const key of ["ended", "running", "jobs", "ended_jobs"]) if (Array.isArray(out[key])) last[key] = out[key].map(brief);
+  if (Array.isArray(out.candidates)) last.candidates_count = out.candidates.length;
+  return jsonBytes(last) <= limitBytes ? last : { result_truncated: true, full_report_note: note, ...(out.job_id ? { job_id: out.job_id, status: out.status } : {}) };
+}
+
+/** Trim a string so its JSON-encoded UTF-8 size stays at or below maxBytes. */
+function trimToBytes(text, maxBytes) {
+  if (maxBytes <= 1) return "";
+  let low = 0;
+  let high = text.length;
+  while (low < high) {
+    const mid = (low + high + 1) >> 1;
+    if (Buffer.byteLength(JSON.stringify(text.slice(0, mid) + "…"), "utf8") <= maxBytes) low = mid;
+    else high = mid - 1;
+  }
+  return low > 0 ? text.slice(0, low) + "…" : "";
 }

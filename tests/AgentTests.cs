@@ -72,6 +72,8 @@ namespace AIMeter
                     claude.Dispatch.Arguments[mode].Contains("--restricted") && codex.Dispatch.Arguments[mode].Contains("--ignore-user-config") &&
                     codex.Dispatch.Arguments[mode].Contains("forced_login_method=\"chatgpt\"") && codex.Dispatch.Arguments[mode].Contains("skills.include_instructions=false"),
                     "A plan agent could load the user's configuration, skills or an API key in " + mode + ".");
+            foreach (var mode in new[] { "read_only", "modify" })
+                Assert(codex.Dispatch.Arguments[mode].Contains("approval_policy=\"never\""), "Codex would ask for an approval nobody can give in " + mode + ".");
             Assert(codex.ProgramFolders["windows"].Single() == @"AppData\Local\OpenAI\Codex\bin\*", "The Codex app's program folder did not load.");
             Assert(AgentPlan.FromJson((Dictionary<string, object>)Json.Parse("{ \"service\": \"claude\", \"sign_in\": { \"arguments\": [\"auth\"] } }")) == null,
                 "A plan without a way to check its sign-in must be ignored.");

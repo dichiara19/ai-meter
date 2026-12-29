@@ -22,6 +22,7 @@ namespace AIMeter
             test("llama.cpp collection scrapes metrics once and only when safe", LlamaCppCollection);
             test("llama.cpp router refresh leaves sleeping and unloaded workers alone", LlamaRouter);
             test("llama-swap refresh reads its llama.cpp upstream directly and passively", LlamaSwap);
+            test("llama-swap offers every model it can start, with what each gives when it says", SwapOffers);
             test("ComfyUI is recognised by its own interface and read without starting work", ComfyUi);
             test("A server known only by /v1/models is one entry, and says what its model gives when it states it", CommonInterface);
             test("A server found only by the common interface is shown only while it holds memory worth a model", WorthShowing);
@@ -265,6 +266,24 @@ namespace AIMeter
                 Assert(provider.LlamaSwap(swap.Port).Single().Busy == 2, "llama-swap lost upstream activity on refresh.");
                 swap.AssertAsked("/running", "/running");
                 worker.AssertAsked("/props", "/metrics");
+            }
+        }
+
+        private static void SwapOffers()
+        {
+            // llama-swap's /v1/models as v285 gives it: a language model with its architecture, a ComfyUI entry without.
+            using (var swap = new Routes(new Dictionary<string, string>
+            {
+                { "/v1/models", "{\"data\":[{\"id\":\"qwen4\",\"owned_by\":\"llama-swap\",\"architecture\":{\"output_modalities\":[\"text\"]},\"context_length\":524288,\"status\":{\"value\":\"unloaded\"}}," +
+                    "{\"id\":\"ls_comfyui\",\"owned_by\":\"llama-swap\"},{\"id\":\"painter\",\"architecture\":{\"output_modalities\":[\"image\"]}},{\"name\":\"no id\"}],\"object\":\"list\"}" },
+            }))
+            {
+                var offers = LocalProvider.SwapOffers(swap.Port, "Windows");
+                Assert(offers.Select(o => o.Model).SequenceEqual(new[] { "qwen4", "ls_comfyui", "painter" }), "llama-swap's models were not all offered, unloaded ones included.");
+                Assert(offers[0].Text == true && offers[0].Context == 524288 && offers[0].Port == swap.Port && offers[0].Where == "Windows" && offers[0].Server == "llama-swap",
+                    "A language model's offer is wrong.");
+                Assert(offers[1].Text == null && offers[2].Text == false, "What a model gives was guessed rather than read.");
+                swap.AssertAsked("/v1/models");
             }
         }
 
