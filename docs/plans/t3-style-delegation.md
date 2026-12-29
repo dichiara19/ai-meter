@@ -96,18 +96,18 @@ The existing tool names are a public contract, so they stay. They gain T3's sema
 
 ## Work plan
 
-Each part lands as its own pull request of about 300 changed lines or fewer. Every part needs the review round in the maintainer's global instructions before it is pushed.
+Each part lands as its own pull request of about 300 changed lines or fewer. Every part is reviewed before it is pushed.
 
-| # | Part | Where | Who |
+| # | Part | Where |
 |---|---|---|---|
-| 0 | This document and [ADR 0007](../adr/0007-delegation-without-polling.md) for the contract above | here | Claude (this session) |
-| 1 | **Shared core** in the plugin: `client_request_id`, `next`, delivery state and `ended_since_last_call`, `delegate_wait` and the `wait` command, `usage` in results | `plugins/ai-meter` | Claude Opus |
-| 2 | **Local models as candidates** in AI Meter: a Pi provider whose `baseUrl` is on `127.0.0.1` or `localhost` is a candidate with `billing: local`; llama-swap's model list counts as available on demand, not only loaded models | `src/` (C#), `agents/pi.json` | Claude Opus |
-| 3 | **Claude Code as coordinator:** plugin hooks (`Stop`, `SessionStart`), background waiter, `alwaysLoad`, MCP timeout, headless allow rules; live in WSL | `plugins/ai-meter` | Session with Opus 5.5 |
-| 4 | **Codex as coordinator:** hooks and wake options from `openai/codex`, the direct registration of the waiting tools, tool timeouts, the plugin manifest; live | `plugins/ai-meter` | Session with GPT-6.3 Astra |
-| 5 | **Antigravity as coordinator and as child:** packaging for agy (MCP entry, allow rules, skill), and `agents/antigravity.json` with a verified dispatch and an event reader in the plugin; live | `plugins/ai-meter`, `agents/` | Session with Gemini 4 Neon |
+| 0 | This document and [ADR 0007](../adr/0007-delegation-without-polling.md) for the contract above | here |
+| 1 | **Shared core** in the plugin: `client_request_id`, `next`, delivery state and `ended_since_last_call`, `delegate_wait` and the `wait` command, `usage` in results | `plugins/ai-meter` |
+| 2 | **Local models as candidates** in AI Meter: a Pi provider whose `baseUrl` is on `127.0.0.1` or `localhost` is a candidate with `billing: local`; llama-swap's model list counts as available on demand, not only loaded models | `src/` (C#), `agents/pi.json` |
+| 3 | **Claude Code as coordinator:** plugin hooks (`Stop`, `SessionStart`), background waiter, `alwaysLoad`, MCP timeout, headless allow rules; live in WSL | `plugins/ai-meter` |
+| 4 | **Codex as coordinator:** hooks and wake options from `openai/codex`, the direct registration of the waiting tools, tool timeouts, the plugin manifest; live | `plugins/ai-meter` |
+| 5 | **Antigravity as coordinator and as child:** packaging for agy (MCP entry, allow rules, skill), and `agents/antigravity.json` with a verified dispatch and an event reader in the plugin; live | `plugins/ai-meter`, `agents/` |
 
-**What part 5 needs in the plugin.** This comes from a read by local Qwen4, checked against the code.
+**What part 5 needs in the plugin.** Checked against the code.
 - Event readers are a registry in `scripts/lib/agents.mjs`: `READERS = { pi, opencode, claude, codex }`, with `canRead` and `readerFor` built on it.
 - `scripts/lib/jobs.mjs` has no runtime names in its code: `choose()` skips any runtime without a reader, and `runAgent` uses `readerFor`.
 - Adding `agy` as a child therefore needs three things:
@@ -122,8 +122,6 @@ Each session starts by reading its CLI's sources:
 - Codex: `openai/codex` (Apache-2.0).
 - Antigravity: `google-antigravity/antigravity-cli`.
 - Claude Code: `anthropics/claude-code`, which has no licence and holds mostly plugins and issues, plus the installed CLI and its documentation.
-
-Narrow, self-contained reads go to the local Qwen4 (`pi`, `qwen4-locale/qwen4`), which costs nothing.
 
 ## Questions the maintainer answered (2026-12-21)
 

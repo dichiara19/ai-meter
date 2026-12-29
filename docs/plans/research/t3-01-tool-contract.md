@@ -1,6 +1,6 @@
 I've mapped T3 Code's delegation contract from the source, read at shallow clone `5d686d07`. There is no `delegate_task` polling loop: a finished child is pushed into the parent thread as a new queued user turn, and every tool result tells a running parent to stop and end its turn. I did not run the tests; the two quoted assertions were read, not executed.
 
-Paths are relative to `/home/giuse/Project/_ref/t3code`. **Read** means seen in code, **Inferred** is my interpretation.
+Paths are relative to the T3 Code repository. **Read** means seen in code, **Inferred** is my interpretation.
 
 ## 1. The tools, their inputs, outputs and errors
 

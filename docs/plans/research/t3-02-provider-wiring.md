@@ -1,6 +1,6 @@
 I've mapped how T3 Code (at `5d686d07`) wires its MCP server and delegated children into Claude Code, Codex and Antigravity. The short answer: T3 starts every agent session itself and hands that session a private credential for its own MCP server. Each child is a separate T3 thread with its own session and credential. When a child finishes or asks a question, T3 pushes a new message into the parent's conversation. A server added with `claude mcp add` (or the other CLIs' equivalents) cannot push messages into a session, so it has to rely on each CLI's own wake features.
 
-Paths are relative to `/home/giuse/Project/_ref/t3code`. **[read]** means I saw it in the code; **[inferred]** means my own reasoning.
+Paths are relative to the T3 Code repository. **[read]** means I saw it in the code; **[inferred]** means my own reasoning.
 
 ## Shared parts (all three providers)
 
