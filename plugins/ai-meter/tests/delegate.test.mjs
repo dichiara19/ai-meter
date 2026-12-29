@@ -7,7 +7,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, 
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import * as jobs from "../scripts/lib/jobs.mjs";
 import * as report from "../scripts/lib/report.mjs";
 import { Activity } from "../scripts/lib/activity.mjs";
@@ -1588,6 +1588,56 @@ test("an idempotency key whose job is not published yet is never taken over whil
   const retried = jobs.start({ task: "x", workspace, client_request_id: "slow-start" });
   assert.notEqual(retried.id, first.id, "a claim whose owner exited without publishing is given up");
   await jobs.wait(retried.id, 20);
+});
+
+test("two processes that find the same abandoned idempotency claim start one job between them", async () => {
+  const { workspace } = setUp({ candidates: [pi] });
+  const first = await jobs.wait(jobs.start({ task: "x", workspace, client_request_id: "abandoned" }).id, 20);
+  const claims = join(dirname(jobs.root()), "requests");
+  const claimFile = join(claims, readdirSync(claims)[0]);
+  const claim = JSON.parse(readFileSync(claimFile, "utf8"));
+  rmSync(join(jobs.root(), first.id), { recursive: true, force: true });
+  const gone = spawn(process.execPath, ["-e", ""]);
+  await new Promise((resolve) => gone.on("exit", resolve));
+  writeFileSync(claimFile, JSON.stringify({ ...claim, owner_pid: gone.pid }));
+
+  const library = pathToFileURL(join(here, "..", "scripts", "lib", "jobs.mjs")).href;
+  const retry = `const jobs = await import(${JSON.stringify(library)});
+    try { const job = jobs.start(${JSON.stringify({ task: "x", workspace, client_request_id: "abandoned" })}); console.log(job.id, job.reused ? "reused" : "started"); }
+    catch (error) { console.log("none", error.message); }`;
+  const answers = await Promise.all([0, 1, 2].map(() => new Promise((resolve) => {
+    let said = "";
+    const child = spawn(process.execPath, ["--input-type=module", "-e", retry], { stdio: ["ignore", "pipe", "inherit"] });
+    child.stdout.on("data", (chunk) => (said += chunk));
+    child.on("close", () => resolve(said.trim()));
+  })));
+  const started = answers.filter((said) => said.endsWith("started"));
+  assert.equal(started.length, 1, answers.join(" | "));
+  for (const said of answers) if (!started.includes(said)) assert.match(said, /reused$|still starting its job/);
+  const job = await jobs.wait(started[0].split(" ")[0], 20);
+  assert.equal(jobs.start({ task: "x", workspace, client_request_id: "abandoned" }).id, job.id, "the key then names the job that started");
+});
+
+test("delegate_status shows this session's jobs, and another session's only when asked", async () => {
+  const { workspace } = setUp({ candidates: [pi] });
+  const theirs = await jobs.wait(jobs.start({ task: "another project", workspace, session: "another-session" }).id, 20);
+  const { server, send, answer } = mcpServer();
+  try {
+    send({ id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", clientInfo: { name: "codex-mcp-client" } } });
+    send({ id: 2, method: "tools/call", params: { name: "delegate", arguments: { task: "mine", workspace, wait_seconds: 20 } } });
+    const mine = (await answer(2)).result.structuredContent;
+    send({ id: 3, method: "tools/call", params: { name: "delegate_status", arguments: {} } });
+    const own = (await answer(3)).result.structuredContent;
+    assert.deepEqual(own.jobs.map((j) => j.job_id), [mine.job_id]);
+    assert.equal(own.other_sessions_jobs, 1);
+    send({ id: 4, method: "tools/call", params: { name: "delegate_status", arguments: { all: true } } });
+    const all = (await answer(4)).result.structuredContent;
+    assert.deepEqual(all.jobs.map((j) => j.job_id).sort(), [mine.job_id, theirs.id].sort());
+    assert.equal(all.other_sessions_jobs, undefined);
+  } finally {
+    server.stdin.end();
+    server.kill();
+  }
 });
 
 test("a lease on another pool than the dispatch is given back and the candidate skipped; the claim names the place", async () => {

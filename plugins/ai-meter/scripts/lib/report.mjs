@@ -65,15 +65,19 @@ export function full(job, jobsFolder) {
  * the task (when its lease was taken), the user's reserve and the reset, and, once it ended, the room after it, from
  * the agent's own events (Claude Code) or a fresh reading by AI Meter. The room after counts everything the account did
  * meanwhile, on any app or PC, so the difference is not this task's alone. Only the windows the task's model draws on.
+ * The note says "not billed" only of a task that completed without a sign of billed usage.
  */
 function drewFrom(job) {
   const plan = job.plan;
+  const billed = job.summary?.billed || job.summary?.paid_request;
+  const cost = billed ? "The agent showed usage billed past the " + plan.service + " plan, and was stopped: see counters.billed and error."
+    : "Drawn from the " + plan.service + " plan's windows" + (job.status === "completed" ? ", not billed." : ".");
   return {
     service: plan.service,
     window: plan.binding_window,
     before: plan.windows,
     ...(job.plan_after ? { after: job.plan_after } : {}),
-    note: "Drawn from the " + plan.service + " plan's windows, not billed. The room after includes anything else this account used meanwhile." + readEarly(job),
+    note: cost + " The room after includes anything else this account used meanwhile." + readEarly(job),
   };
 }
 

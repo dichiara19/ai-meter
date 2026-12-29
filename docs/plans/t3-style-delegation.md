@@ -85,6 +85,7 @@ The existing tool names are a public contract, so they stay. They gain T3's sema
   - As built: `ended_since_last_call` is named `ended_jobs`, and `usage` is `plan` for a subscription plan and `room` for a free pool.
 - `delegate_wait` is new, and is also the background waiter's command (`ai-meter-delegate wait`). It waits on one or more tasks for at most 45 s through MCP, or without a limit from the shell. It returns `next` when it times out.
 - `delegate_cancel` and `delegate_status` are unchanged.
+  - As built: `delegate_status` lists the current session's jobs and counts the others; `all: true` lists them too.
 
 **Default order:** local models, then free ones, then plan room about to be lost, then, only with consent, the plan within the reserve. Paid usage stays excluded (ADR 0003). The coordinator can pin any allowed target.
 

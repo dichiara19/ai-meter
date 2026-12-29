@@ -3,7 +3,7 @@
 //
 //   node delegate.mjs start --workspace <folder> [--mode modify] [--service s] [--model m] [--effort e] [--runtime r] [--where w]
 //                           [--managed true|false] [--allow-best-effort true] [--allow-free-tier true]
-//                           [--allow-plan true --coordinator <service>] [--timeout <seconds>] [--wait <seconds>]
+//                           [--allow-plan <service> --coordinator <service>] [--timeout <seconds>] [--wait <seconds>]
 //                                                                        the task is read from stdin
 //   node delegate.mjs result <job> [--wait <seconds>]
 //   node delegate.mjs status
@@ -37,7 +37,8 @@ function options(args) {
     named[name] = bare ? "true" : args[++i];
   }
   if (named.min_context) named.min_context = Number(named.min_context);
-  for (const flag of FLAGS) if (flag in named) named[flag] = named[flag] === "true";
+  // allow_plan also takes the plan's service, so it goes on as it was written.
+  for (const flag of FLAGS) if (flag in named && flag !== "allow_plan") named[flag] = named[flag] === "true";
   return { named, positional };
 }
 

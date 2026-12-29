@@ -176,7 +176,7 @@ namespace AIMeter
                          { "from", new Dictionary<string, object> { { "type", "string" }, { "enum", new List<object> { "windows", "wsl" } },
                              { "description", "Where the caller runs. For the same model, an agent in that place comes first, which avoids starting it through wsl.exe." } } },
                          { "include_plan", Property("boolean", "Also accept capacity included in a subscription plan the user allowed in Settings: Claude Code on the Claude plan, Codex on the ChatGPT plan, Antigravity CLI on the Google account's quotas, with their own sign-in. Never pay-as-you-go: a plan with extra usage or credits on, or below the user's reserve, is excluded. Free models come first; a plan whose room is about to be lost at a reset comes before other plans. Ask the user first. Off by default.") },
-                         { "coordinator", Property("string", "The service the caller itself runs on, such as claude or openai. A plan on that service saves nothing and is excluded (same_plan_as_coordinator); without it, every plan is excluded.") },
+                         { "coordinator", Property("string", "The service the caller itself runs on, such as claude, openai or antigravity, or other for none that AI Meter reads. A plan on that service saves nothing and is excluded (same_plan_as_coordinator); without it, or with a name AI Meter does not know, every plan is excluded (coordinator_unknown).") },
                          { "refresh", refresh("their limits") },
                          { "max_age_seconds", maxAge("their limits") },
                      }, true),
@@ -911,7 +911,7 @@ namespace AIMeter
                 Plan = true, Coordinator = Json.Str(args, "coordinator"), PlansAllowed = settings == null ? null : settings.PlansAllowed(),
             });
             if (gate == "plan_off_in_settings") return error("Delegated tasks may not draw on the " + service + " plan: the user has not allowed it in AI Meter's Settings › MCP › Subscription plans.");
-            if (gate == "coordinator_unknown") return error("Say which service the coordinator runs on (coordinator), so that its own plan is never used.");
+            if (gate == "coordinator_unknown") return error("Say which service the coordinator runs on (coordinator), so that its own plan is never used: claude, openai, antigravity or another service AI Meter reads, or other for none of them.");
             if (gate != null) return error("The coordinator runs on the " + service + " plan itself: a task there would save nothing (" + gate + ").");
             if (agent.Dispatch == null) return error(agent.Name + " is not supported for delegation yet: no way to start it has been verified.");
             string where = Json.Str(args, "where"), distro = Json.Str(args, "distro");
@@ -929,13 +929,13 @@ namespace AIMeter
             {
                 // The room before leases: Claim counts the active ones itself, together with taking the slot.
                 PlanRoom planRoom;
-                var room = Candidates.PlanRoomOf(provider, service, model, reserves, now, null, out planRoom);
+                var room = Candidates.PlanRoomOf(provider, access, model, reserves, now, null, out planRoom);
                 if (room.Blocking == null && leases.BackoffUntil(pool) > now) { room.Blocking = "rate_limited"; room.Until = leases.BackoffUntil(pool); room.MaxNewJobs = 0; }
                 var lease = room.Blocking != null ? null : leases.Claim(pool, service, model, runtime, Json.Str(args, "client"), (int)(Json.Num(args, "ttl_seconds") ?? 0), room.MaxNewJobs, now);
                 if (lease == null)
                 {
                     PlanRoom ignored;
-                    return ToolResult(new Dictionary<string, object> { { "refused", true }, { "pool", pool }, { "headroom", RoomJson(Candidates.PlanRoomOf(provider, service, model, reserves, now, leases, out ignored)) } }, false);
+                    return ToolResult(new Dictionary<string, object> { { "refused", true }, { "pool", pool }, { "headroom", RoomJson(Candidates.PlanRoomOf(provider, access, model, reserves, now, leases, out ignored)) } }, false);
                 }
                 return ToolResult(new Dictionary<string, object>
                 {

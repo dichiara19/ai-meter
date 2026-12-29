@@ -9,8 +9,8 @@ namespace AIMeter
     /// Antigravity CLI on a Google AI plan, drawing
     /// on room the plan's windows already pay for. They are offered only when the request asks for them (include_plan),
     /// the user allowed that plan in Settings, the coordinator said which service it runs on and it is another one, and
-    /// a fresh reading shows the plan signed in, with no paid usage beyond it and room above the user's reserve in every
-    /// window. Anything unknown excludes the plan, with the reason: room is never assumed.
+    /// a fresh reading shows the plan signed in, on the account the agent itself uses, with no paid usage beyond it and
+    /// room above the user's reserve in every window. Anything unknown excludes the plan, with the reason: room is never assumed.
     ///
     /// Free candidates come first and plans are the fallback; among plans, one whose room is about to be lost (a 5-hour
     /// window resetting within the hour, or a weekly one within a day) comes first (PlanTier).
@@ -51,8 +51,8 @@ namespace AIMeter
         }
 
         /// <summary>
-        /// An agent's access to a plan: the service and the agent's place, with an opaque id like a key's (there is no key
-        /// to hash: the agent uses its own sign-in, which AI Meter never reads).
+        /// An agent's access to a plan: the service and the agent's place, with an opaque id like a key's. There is no key
+        /// to hash: the agent uses its own sign-in, from which AI Meter keeps only an opaque key of the account (PlanAccountIn).
         /// </summary>
         internal static RuntimeAccess PlanAccess(string service, string runtime, string where, string distro)
         {
@@ -61,6 +61,22 @@ namespace AIMeter
             access.Provider = service;
             access.Distro = distro;
             return access;
+        }
+
+        /// <summary>
+        /// The account a plan's agent is signed in to under a home folder, as an opaque key equal to the PlanAccount of a
+        /// reading of the same account. Null when it is signed out, when its sign-in cannot be read or names no account,
+        /// and for a service AI Meter cannot tell accounts of: the plan is then left out.
+        /// </summary>
+        internal static string PlanAccountIn(string service, string home)
+        {
+            switch (service)
+            {
+                case "claude": return ClaudeProvider.AccountIn(home);
+                case "openai": return CodexProvider.AccountIn(home);
+                case "antigravity": return AntigravityProvider.AccountIn(home);
+                default: return null;
+            }
         }
 
         /// <summary>
@@ -110,16 +126,23 @@ namespace AIMeter
                         result.Exclude(service, models[i].Id, need, null);
                         continue;
                     }
-                    PlanRoom plan;
-                    var room = PlanRoomOf(provider, service, models[i].Id, req.Reserves, now, leases, out plan);
-                    if (room.Blocking != null)
-                    {
-                        result.Exclude(service, models[i].Id, room.Blocking, room.Until);
-                        continue;
-                    }
-                    plan.ModelOrder = i;
+                    var blocked = new List<PoolRoom>();
                     foreach (var a in access)
+                    {
+                        PlanRoom plan;
+                        var room = PlanRoomOf(provider, a, models[i].Id, req.Reserves, now, leases, out plan);
+                        if (room.Blocking != null)
+                        {
+                            blocked.Add(room);
+                            continue;
+                        }
+                        plan.ModelOrder = i;
                         result.Chosen.Add(new Candidate { Provider = provider, Model = models[i], Access = a, Room = room, Pool = PlanPool(service), Plan = plan });
+                    }
+                    // Left out only when no place can take a task on it.
+                    if (blocked.Count < access.Count) continue;
+                    var opensFirst = FirstToOpen(blocked);
+                    result.Exclude(service, models[i].Id, opensFirst.Blocking, opensFirst.Until);
                 }
             }
         }
@@ -159,19 +182,23 @@ namespace AIMeter
                 {
                     var rooms = new List<PoolRoom>();
                     foreach (var model in state.Models)
-                    {
-                        PlanRoom plan;
-                        rooms.Add(PlanRoomOf(provider, service, model, req.Reserves, now, leases, out plan));
-                        state.Expiring |= plan.Expiring;
-                    }
-                    // One model with room is enough; without any, the plan opens again with the first that does.
-                    var blocked = rooms.Any(r => r.Blocking == null) ? null : rooms.OrderBy(r => r.Until ?? DateTime.MaxValue).First();
+                        foreach (var a in access)
+                        {
+                            PlanRoom plan;
+                            rooms.Add(PlanRoomOf(provider, a, model, req.Reserves, now, leases, out plan));
+                            state.Expiring |= plan.Expiring;
+                        }
+                    // One model with room in one place is enough; without any, the plan opens again with the first that does.
+                    var blocked = rooms.Any(r => r.Blocking == null) ? null : FirstToOpen(rooms);
                     if (blocked != null) { state.Reason = blocked.Blocking; state.Until = blocked.Until; }
                 }
                 states.Add(state);
             }
             return states;
         }
+
+        /// <summary>Of rooms that are all blocked, the one that opens again first; one with no known time comes last.</summary>
+        private static PoolRoom FirstToOpen(IEnumerable<PoolRoom> blocked) { return blocked.OrderBy(r => r.Until ?? DateTime.MaxValue).First(); }
 
         /// <summary>The places a plan's agent can run in, in a fixed order.</summary>
         private static List<RuntimeAccess> PlanPlaces(RuntimeScan runtimes, RuntimeKind kind)
@@ -191,29 +218,44 @@ namespace AIMeter
             return req.Plan ? PlanRefusal(service, req) : "plan_not_requested";
         }
 
+        /// <summary>What a coordinator says when it runs on no service AI Meter knows: none of the plans is its own.</summary>
+        internal const string OtherCoordinator = "other";
+
         /// <summary>
-        /// Whether the coordinator runs on this service, so that a task on its plan would save nothing. A coordinator that
-        /// names its agent instead of its service (codex for openai) means the plan that agent runs on.
+        /// The service a coordinator runs on, from the name it gave, or null when that names nothing AI Meter knows: a
+        /// mistyped name must not pass for a coordinator without a plan and be offered its own. Known are a service's id or
+        /// name ("ChatGPT" for openai), an agent's id or name, meaning the plan that agent runs on ("codex") or, for one
+        /// without a plan, none (OtherCoordinator), and OtherCoordinator itself.
         /// </summary>
-        private static bool IsCoordinators(string service, Requirements req)
+        internal static string CoordinatorService(string named)
         {
-            if (string.Equals(req.Coordinator, service, StringComparison.OrdinalIgnoreCase)) return true;
-            var agent = Agents.All.FirstOrDefault(a => string.Equals(a.Id, req.Coordinator, StringComparison.OrdinalIgnoreCase));
-            return agent != null && agent.Plan != null && agent.Plan.Service == service;
+            string name = (named ?? "").Trim();
+            Func<string, bool> isNamed = known => string.Equals(known, name, StringComparison.OrdinalIgnoreCase);
+            if (isNamed("")) return null;
+            if (isNamed(OtherCoordinator)) return OtherCoordinator;
+            var agent = Agents.All.FirstOrDefault(a => isNamed(a.Id) || isNamed(a.Name));
+            if (agent != null && agent.Plan != null) return agent.Plan.Service;
+            string service = Definitions.Reserved.Concat(Definitions.All.Select(d => d.Id)).FirstOrDefault(id => isNamed(id) || isNamed(HistoryVisuals.ProviderName(id)));
+            return service ?? (agent == null ? null : OtherCoordinator);
         }
+
+        /// <summary>Whether the coordinator runs on this service, so that a task on its plan would save nothing.</summary>
+        private static bool IsCoordinators(string service, Requirements req) { return CoordinatorService(req.Coordinator) == service; }
 
         /// <summary>What keeps a plan from any task, whether or not this request asks for plans; null when nothing does.</summary>
         private static string PlanRefusal(string service, Requirements req)
         {
             if (req.PlansAllowed == null || !req.PlansAllowed.Contains(service)) return "plan_off_in_settings";
-            if (string.IsNullOrEmpty(req.Coordinator)) return "coordinator_unknown";
+            if (CoordinatorService(req.Coordinator) == null) return "coordinator_unknown";
             if (IsCoordinators(service, req)) return "same_plan_as_coordinator";
             return null;
         }
 
         /// <summary>
-        /// The room a plan has now for a task on a model, and its windows (plan). Blocked when the reading is missing or
-        /// older than PlanReadingMaxAge (plan_usage_unknown), does not show a plan sign-in (plan_sign_in_not_confirmed),
+        /// The room a plan has now for a task on a model by one agent (access), and its windows (plan). Blocked when the
+        /// reading is missing or older than PlanReadingMaxAge (plan_usage_unknown), does not show a plan sign-in
+        /// (plan_sign_in_not_confirmed), is not known to be of the account the agent itself is signed in to
+        /// (plan_account_not_confirmed: another account has other windows, and may have paid usage on),
         /// paid usage beyond the plan is on (plan_extra_usage_on for Claude, plan_credits_on for Codex), or a window is at
         /// or below the user's reserve (plan_reserve, until that window resets). The windows are the 5-hour one, the
         /// weekly one, and those of the model when the plan has them; the tightest above its reserve binds. A reading
@@ -226,14 +268,16 @@ namespace AIMeter
         /// task (useG1Credits false in --settings), as Codex's forced_login_method keeps out an API key; when the user's
         /// own setting is on, the candidate only carries a warning (Dispatch.PlanOverage).
         /// </summary>
-        internal static PoolRoom PlanRoomOf(ProviderState provider, string service, string model, IDictionary<string, int> reserves, DateTime now,
+        internal static PoolRoom PlanRoomOf(ProviderState provider, RuntimeAccess access, string model, IDictionary<string, int> reserves, DateTime now,
             LeaseBook leases, out PlanRoom plan)
         {
+            string service = access.Service;
             plan = new PlanRoom { Service = service };
             var room = new PoolRoom { MaxNewJobs = 1 };
             var u = provider == null ? null : provider.Usage;
             if (u == null || now - u.At > PlanReadingMaxAge) return Block(room, "plan_usage_unknown");
             if (u.SignIn == null || !PlanSignIns.Contains(u.SignIn)) return Block(room, "plan_sign_in_not_confirmed");
+            if (u.PlanAccount == null || u.PlanAccount != access.PlanAccount) return Block(room, "plan_account_not_confirmed");
             if (u.ExtraActive) return Block(room, "plan_extra_usage_on");
             if (u.CreditsAvailable) return Block(room, "plan_credits_on");
             plan.ReadAt = u.At;

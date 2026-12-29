@@ -16,7 +16,7 @@ import { randomUUID } from "node:crypto";
 import * as claude from "./lib/claude.mjs";
 import * as jobs from "./lib/jobs.mjs";
 import { place, withMeter } from "./lib/meter.mjs";
-import { coordinatorOf } from "./lib/plan.mjs";
+import { coordinatorService } from "./lib/plan.mjs";
 import * as report from "./lib/report.mjs";
 import { VERSION } from "./lib/version.mjs";
 
@@ -39,10 +39,12 @@ const freeTier = (verb) => ({
   type: "boolean",
   description: verb + " free-tier models (Cloudflare Workers AI): priced, but free within a daily allocation. The plugin stops the agent when its requests reach the budget AI Meter grants; one request can still cross it, and on a paid plan that request is billed. Only with the user's agreement. Default false.",
 });
-const plan = (verb) => ({
+const PLANS = "Codex on the ChatGPT plan (openai), Claude Code on the Claude plan (claude), Antigravity CLI on the Google account's quotas (antigravity), each with its own sign-in and never pay-as-you-go, only for plans the user allowed in AI Meter's Settings and never the plan this coordinator runs on. ";
+const includePlan = {
   type: "boolean",
-  description: verb + " a coding agent on one of the user's subscription plans, never pay-as-you-go: Codex on the ChatGPT plan, Claude Code on the Claude plan, Antigravity CLI on the Google account's quotas, each with its own sign-in, only for plans the user allowed in AI Meter's Settings and never the plan this coordinator runs on. Local and free models come first; a plan whose room is about to be lost at a reset comes before other plans. Only with the user's agreement. Default false.",
-});
+  description: "Also list the user's subscription plans: " + PLANS + "They come after local and free models, one whose room is about to be lost at a reset first. Default false.",
+};
+const allowPlan = text("The service of the one subscription plan the user agreed to for this task: " + PLANS + "Local and free models are still tried first, and no other plan is used when this one cannot take the task: ask the user again. \"true\" is enough only when a single plan is in play. Default: no plan.");
 const coordinator = text("The service this coordinator runs on (claude, openai or antigravity), when it is not Claude Code, Codex or Antigravity CLI on its own plan: its plan is never used. Known from the client by default.");
 const bestEffort = (verb) => ({
   type: "boolean",
@@ -81,7 +83,7 @@ const TOOLS = [
         managed: { type: "boolean", description: "true: only AI Meter's managed Pi, a copy the user installed in AI Meter's Settings, inside WSL or on Windows (pin one with where; the Windows copy takes Windows folders only); false: only agents the user installed. Default: either." },
         allow_best_effort: bestEffort("Also use, after every ordinary candidate,"),
         allow_free_tier: freeTier("Also use"),
-        allow_plan: plan("Also use"),
+        allow_plan: allowPlan,
         coordinator,
         timeout_seconds: integer(`Stop the agent after this long: default ${jobs.DEFAULT_TIMEOUT_SECONDS}, at most ${jobs.MAXIMUM_TIMEOUT_SECONDS}.`),
         wait_seconds: integer(`Seconds to wait for the job to end before answering, at most ${MAXIMUM_WAIT_SECONDS} (default 0). Only when this turn needs the result.`),
@@ -109,8 +111,14 @@ const TOOLS = [
   {
     name: "delegate_status",
     annotations: READS,
-    description: "The latest delegated jobs, newest first, with status and candidate.",
-    inputSchema: { type: "object", properties: { limit: integer("How many jobs, default 10.") } },
+    description: "The latest delegated jobs of this session, newest first, with status and candidate, and how many other sessions' jobs are kept on this PC.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        limit: integer("How many jobs, default 10."),
+        all: { type: "boolean", description: "Also other sessions' jobs, which can belong to other projects. Only when the user asks for them, for example to find a task started before this session was restarted. Default false." },
+      },
+    },
   },
   {
     name: "delegate_cancel",
@@ -122,7 +130,7 @@ const TOOLS = [
     name: "delegate_candidates",
     annotations: READS,
     description: "Where a task could run now, from AI Meter: candidates in order (local, free, then plans when asked for), each with its context, reply size, efforts and why it stands there; each pool's room; plans, the room and reset of every subscription plan and whether a task could use it, always; why other models are left out and which agents were found. Starts nothing.",
-    inputSchema: { type: "object", properties: { ...needs, include_best_effort: bestEffort("Also list"), include_free_tier: freeTier("Also list"), include_plan: plan("Also list"), coordinator } },
+    inputSchema: { type: "object", properties: { ...needs, include_best_effort: bestEffort("Also list"), include_free_tier: freeTier("Also list"), include_plan: includePlan, coordinator } },
   },
 ];
 
@@ -181,14 +189,23 @@ async function call(name, rawArgs, session) {
         ...(running.length ? { next: nextFor(running[0], running) } : {}),
       };
     }
-    case "delegate_status":
-      return { jobs: jobs.list(Number(args.limit) || 10).map(report.brief) };
+    case "delegate_status": {
+      // Another session's task can hold another project's content, so it is shown only when asked for.
+      const every = jobs.list(Infinity);
+      const shown = args.all === true ? every : every.filter((job) => job.session === session);
+      const others = every.length - shown.length;
+      return {
+        jobs: shown.slice(0, Math.max(Number(args.limit) || 10, 1)).map(report.brief),
+        ...(others ? { other_sessions_jobs: others, other_sessions_note: "Jobs of other sessions, perhaps of other projects, are left out. Pass all: true only if the user asks for them." } : {}),
+      };
+    }
     case "delegate_cancel":
       return reportOf(await jobs.cancel(args.job_id));
     case "delegate_candidates": {
       const from = place();
-      const own = args.coordinator || coordinatorOf(client);
-      return report.candidates(await withMeter((meter) => meter.call("list_candidates", { tools: true, ...(from ? { from } : {}), ...args, ...(own ? { coordinator: own } : {}) })));
+      const { coordinator: named, ...asked } = args;
+      const own = coordinatorService(named, client);
+      return report.candidates(await withMeter((meter) => meter.call("list_candidates", { tools: true, ...(from ? { from } : {}), ...asked, ...(own ? { coordinator: own } : {}) })));
     }
     default:
       throw new Error("Unknown tool: " + name);

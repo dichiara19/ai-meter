@@ -29,6 +29,9 @@ namespace AIMeter
             test("list_candidates always says how every plan stands, and seeing one never makes it a candidate", PlanStates);
             test("A plan's state gives the reason that keeps every model from it, and until when", PlanStateReasons);
             test("get_limits names each plan window as a lease does, with the models it covers", WindowNames);
+            test("A plan is offered only where its agent is signed in to the account that was read", PlanAccounts);
+            test("A plan agent's account is read from its home, and a sign-in that names none says nothing", AccountsInHomes);
+            test("A coordinator is known by its service or agent, and a name AI Meter does not know excludes every plan", Coordinators);
         }
 
         private static void OverageSetting()
@@ -97,6 +100,7 @@ namespace AIMeter
             {
                 var u = AntigravityProvider.Parse(QuotaSummary(now));
                 u.SignIn = AntigravityProvider.SignInOf(Json.Parse(load));
+                u.PlanAccount = Account;
                 u.At = now.AddMinutes(-2);
                 return u;
             };
@@ -112,6 +116,7 @@ namespace AIMeter
             var agy = Candidates.PlanAccess("antigravity", "antigravity", "wsl", "Test-1");
             agy.Program = "/home/me/.local/bin/agy";
             agy.Home = "/home/me";
+            agy.PlanAccount = Account;
             scan.Access.Add(agy);
             var local = Candidates.Access("qwen4-locale", "pi", "wsl", "local\npi\n/home/me");
             local.Local = true;
@@ -138,9 +143,9 @@ namespace AIMeter
 
             // The used-up "Claude + GPT" group binds its own models only; a model no group covers has no known room.
             PlanRoom plan;
-            var claudeRoom = Candidates.PlanRoomOf(snapshot(pro).Providers.First(p => p.Id == "antigravity"), "antigravity", "claude-sonnet-5-5", null, now, null, out plan);
+            var claudeRoom = Candidates.PlanRoomOf(snapshot(pro).Providers.First(p => p.Id == "antigravity"), agy, "claude-sonnet-5-5", null, now, null, out plan);
             Assert(claudeRoom.Blocking == "plan_reserve" && plan.Windows.Single().Name == "7d Claude + GPT", "The used-up Claude + GPT group did not block its own models.");
-            Assert(Candidates.PlanRoomOf(snapshot(pro).Providers.First(p => p.Id == "antigravity"), "antigravity", "argon-1", null, now, null, out plan).Blocking == "plan_usage_unknown",
+            Assert(Candidates.PlanRoomOf(snapshot(pro).Providers.First(p => p.Id == "antigravity"), agy, "argon-1", null, now, null, out plan).Blocking == "plan_usage_unknown",
                 "A model in no quota group was given room.");
 
             // The free tier has no paidTier: its quotas cost nothing, so it is offered with the same consent and reserves.
@@ -187,7 +192,7 @@ namespace AIMeter
             NetworkBackoff.Clear();
             var now = DateTime.Now;
             Func<long, long, Selection> asking = (context, output) => Candidates.Select(Fixture(now), Scan(),
-                new Requirements { Tools = true, Plan = true, Coordinator = "nobody", PlansAllowed = new[] { "claude", "openai" }, MinContext = context, MinOutput = output }, now);
+                new Requirements { Tools = true, Plan = true, Coordinator = "other", PlansAllowed = new[] { "claude", "openai" }, MinContext = context, MinOutput = output }, now);
 
             var big = asking(300000, 0);
             Assert(ReasonFor(big, "claude", "sonnet") == null && ReasonFor(big, "claude", "opus") == "context_unknown",
@@ -227,10 +232,13 @@ namespace AIMeter
             if (!condition) throw new Exception(message);
         }
 
+        /// <summary>The account every fixture reads and every plan agent is signed in to, unless a test says otherwise.</summary>
+        private const string Account = "one account";
+
         /// <summary>A plan's usage: the 5-hour and weekly windows with the share used and their resets.</summary>
         private static Usage PlanUsage(string signIn, double fiveHoursUsed, double weekUsed, DateTime now, TimeSpan? fiveHoursLeft = null, TimeSpan? weekLeft = null)
         {
-            var u = new Usage { Source = "live", At = now.AddMinutes(-2), SignIn = signIn };
+            var u = new Usage { Source = "live", At = now.AddMinutes(-2), SignIn = signIn, PlanAccount = Account };
             u.Windows.Add(new UsageWindow { Label = "Session 5 h", Short = UsageWindow.ShortFiveHours, Used = fiveHoursUsed, ResetsAt = now.Add(fiveHoursLeft ?? TimeSpan.FromHours(3)) });
             u.Windows.Add(new UsageWindow { Label = "Week", Short = UsageWindow.ShortWeek, Used = weekUsed, ResetsAt = now.Add(weekLeft ?? TimeSpan.FromDays(4)) });
             return u;
@@ -258,10 +266,12 @@ namespace AIMeter
             var claude = Candidates.PlanAccess("claude", "claude", "wsl", "Test-1");
             claude.Program = "/home/me/.local/bin/claude";
             claude.Home = "/home/me";
+            claude.PlanAccount = Account;
             scan.Access.Add(claude);
             var codex = Candidates.PlanAccess("openai", "codex", "wsl", "Test-1");
             codex.Program = "/home/me/.npm-global/bin/codex";
             codex.Home = "/home/me";
+            codex.PlanAccount = Account;
             codex.NeedsNode = true;
             codex.NodeFolder = "/usr/bin";
             codex.ModelsFile = CodexModels();
@@ -377,11 +387,130 @@ namespace AIMeter
             Assert(ReasonFor(scopedSelection, "claude", "opus") == "plan_reserve" && ReasonFor(scopedSelection, "claude", "sonnet") == null, "A model's own window did not bind only that model.");
 
             PlanRoom plan;
-            var room = Candidates.PlanRoomOf(Fixture(now).Providers[0], "claude", "sonnet", null, now, null, out plan);
+            var claude = Scan().Access.Single(a => a.Runtime == "claude");
+            var room = Candidates.PlanRoomOf(Fixture(now).Providers[0], claude, "sonnet", null, now, null, out plan);
             Assert(room.MaxNewJobs == 1 && plan.Binding.Name == "7d" && Math.Abs(room.Ratio.Value - (70 - 25) / 75.0) < 1e-9, "The binding window or the room above the reserve is wrong.");
             var book = new LeaseBook(null);
             book.Claim(Candidates.PlanPool("claude"), "claude", "sonnet", "claude", "test", 600, 1, now);
-            Assert(Candidates.PlanRoomOf(Fixture(now).Providers[0], "claude", "sonnet", null, now, book, out plan).Blocking == "leased", "A plan must take one task at a time.");
+            Assert(Candidates.PlanRoomOf(Fixture(now).Providers[0], claude, "sonnet", null, now, book, out plan).Blocking == "leased", "A plan must take one task at a time.");
+        }
+
+        private static void PlanAccounts()
+        {
+            NetworkBackoff.Clear();
+            var now = DateTime.Now;
+            const string NotConfirmed = "plan_account_not_confirmed";
+            Func<string, string, string> reason = (read, agent) =>
+            {
+                var usage = PlanUsage("plan", 10, 10, now);
+                usage.PlanAccount = read;
+                var scan = Scan();
+                scan.Access.Single(a => a.Runtime == "claude").PlanAccount = agent;
+                return ReasonFor(Candidates.Select(Fixture(now, usage), scan, Asking("openai", "claude"), now), "claude", "sonnet");
+            };
+            Assert(reason("a", "a") == null, "The account that was read was refused.");
+            Assert(reason("a", "b") == NotConfirmed, "One account's room was offered to an agent signed in to another.");
+            Assert(reason("a", null) == NotConfirmed && reason(null, "a") == NotConfirmed && reason(null, null) == NotConfirmed, "An unknown account passed for the one that was read.");
+
+            // Signed in to two accounts in two places: only the place with the account that was read can take a task.
+            var two = Scan();
+            var other = Candidates.PlanAccess("claude", "claude", "wsl", "Test-2");
+            other.Program = "/home/me/.local/bin/claude";
+            other.PlanAccount = "another account";
+            two.Access.Add(other);
+            var offered = Candidates.Select(Fixture(now), two, Asking("openai", "claude"), now);
+            Assert(offered.Chosen.Where(c => c.Provider.Id == "claude").All(c => c.Access.Distro == "Test-1") && offered.Chosen.Count(c => c.Provider.Id == "claude") == 4 &&
+                ReasonFor(offered, "claude", "sonnet") == null, "Two places on two accounts were not told apart.");
+            Assert(Candidates.PlanStates(Fixture(now), two, Asking("openai", "claude"), now, null).Single(p => p.Service == "claude").Reason == null, "A plan usable in one of two places was reported closed.");
+
+            // The sign-in changed after the list was made: the claim, the last check before a task starts, refuses it.
+            var scanned = Scan();
+            scanned.Access.Single(a => a.Runtime == "codex").PlanAccount = "another account";
+            WithPlansAllowed(() =>
+            {
+                var server = new McpServer(() => Fixture(now), () => false, null, null, () => scanned, new LeaseBook(null));
+                var claim = Call(server, "claim_capacity", "{\"service\":\"openai\",\"model\":\"gpt-a\",\"runtime\":\"codex\",\"coordinator\":\"claude\",\"client\":\"test\"}");
+                Assert(Json.Bool(claim, "refused") && Json.Str(Json.Obj(Json.Obj(claim, "headroom"), "blocking"), "reason") == NotConfirmed, "A lease was given on another account: " + Json.Serialize(claim));
+                var state = Plans(Call(server, "list_candidates", "{\"coordinator\":\"claude\"}")).Single(p => Json.Str(p, "service") == "openai");
+                Assert(Json.Str(state, "status") == "unavailable" && Json.Str(state, "reason") == NotConfirmed, "The plan's state does not say its account is not confirmed.");
+                Assert(!Json.Serialize(state).Contains("account\":") && !Json.Serialize(state).Contains(Account), "The account's key left AI Meter.");
+            });
+
+            var reading = PlanUsage("plan", 10, 10, now);
+            Assert(reading.AsCache().PlanAccount == Account && reading.With(new UsageWindow[0]).PlanAccount == Account, "A copy of a reading lost its account.");
+        }
+
+        private static void AccountsInHomes()
+        {
+            Func<string> newHome = () => Path.Combine(Settings.Folder, "account-home-" + Guid.NewGuid().ToString("N"));
+            Func<string, string, string> homeWith = (file, text) =>
+            {
+                string home = newHome(), path = Path.Combine(home, file);
+                Directory.CreateDirectory(Path.GetDirectoryName(path));
+                File.WriteAllText(path, text, new UTF8Encoding(false));
+                return home;
+            };
+            Action<string, string, string, string[], string[]> check = (service, file, signIn, others, unknown) =>
+            {
+                string key = Candidates.PlanAccountIn(service, homeWith(file, signIn));
+                Assert(key != null && key == Candidates.PlanAccountIn(service, homeWith(file, signIn)), service + ": the same account in two homes was not recognised.");
+                foreach (var text in others)
+                {
+                    string different = Candidates.PlanAccountIn(service, homeWith(file, text));
+                    Assert(different != null && different != key, service + ": another account passed for the same one: " + text);
+                }
+                foreach (var text in unknown) Assert(Candidates.PlanAccountIn(service, homeWith(file, text)) == null, service + ": a sign-in that names no account got one: " + text);
+                Assert(Candidates.PlanAccountIn(service, newHome()) == null, service + ": a home without a sign-in got an account.");
+            };
+
+            const string Claude = "{ \"claudeAiOauth\": { \"accessToken\": \"t\", \"accountUuid\": \"a1\", \"organizationUuid\": \"o1\" } }";
+            const string ClaudeFile = @".claude\.credentials.json";
+            check("claude", ClaudeFile, Claude, new[] { Claude.Replace("a1", "a2"), Claude.Replace("o1", "o2") },
+                new[] { "{}", "{ \"claudeAiOauth\": { \"accessToken\": \"t\" } }", Claude.Replace("\"t\"", "\"\""), Claude.Substring(0, 60) });
+            // An older CLI's sign-in names no account: the profile beside it does.
+            string older = homeWith(ClaudeFile, "{ \"claudeAiOauth\": { \"accessToken\": \"t\" } }");
+            File.WriteAllText(Path.Combine(older, ".claude.json"), "{ \"oauthAccount\": { \"accountUuid\": \"a1\", \"organizationUuid\": \"o1\" } }", new UTF8Encoding(false));
+            Assert(Candidates.PlanAccountIn("claude", older) == Candidates.PlanAccountIn("claude", homeWith(ClaudeFile, Claude)), "The profile of an older sign-in was not read.");
+
+            Func<string, string> token = email => "h." + Convert.ToBase64String(Encoding.UTF8.GetBytes("{ \"email\": \"" + email + "\" }")).TrimEnd('=').Replace('+', '-').Replace('/', '_') + ".s";
+            Func<string, string, string> codex = (workspace, email) => "{ \"auth_mode\": \"chatgpt\", \"tokens\": { \"account_id\": \"" + workspace + "\", \"id_token\": \"" + token(email) + "\" } }";
+            check("openai", @".codex\auth.json", codex("w1", "me@example.com"), new[] { codex("w2", "me@example.com"), codex("w1", "you@example.com") },
+                new[] { "{ \"auth_mode\": \"apikey\", \"OPENAI_API_KEY\": \"k\", \"tokens\": null }", "{ \"tokens\": { \"account_id\": \"w1\", \"id_token\": \"broken\" } }" });
+            Assert(Candidates.PlanAccountIn("openai", homeWith(@".codex\auth.json", codex("w1", "Me@Example.com"))) == Candidates.PlanAccountIn("openai", homeWith(@".codex\auth.json", codex("w1", "me@example.com"))),
+                "The same email in another case was taken for another account.");
+
+            const string Google = "{ \"token\": { \"access_token\": \"t\", \"refresh_token\": \"r1\" }, \"auth_method\": \"consumer\", \"id_token_email\": \"me@example.com\" }";
+            const string GoogleFile = @".gemini\antigravity-cli\antigravity-oauth-token";
+            check("antigravity", GoogleFile, Google, new[] { Google.Replace("me@", "you@"), "{ \"token\": { \"refresh_token\": \"r1\" } }" },
+                new[] { "{ \"token\": { \"access_token\": \"t\" } }", Google.Replace("\"consumer\"", "\"business\", \"unified\": true") });
+            Assert(Candidates.PlanAccountIn("antigravity", homeWith(GoogleFile, Google)) == AntigravityProvider.AccountOf(Json.Parse(Google.Replace("\"consumer\"", "\"consumer\", \"unified\": true"))),
+                "The same consumer account under the CLI's two kinds of sign-in was not recognised.");
+
+            Assert(Candidates.PlanAccountIn("someone-else", homeWith(ClaudeFile, Claude)) == null, "A service AI Meter cannot tell accounts of got one.");
+
+            // The scan of an agent's home takes its account along.
+            string installed = homeWith(ClaudeFile, Claude);
+            Directory.CreateDirectory(Path.Combine(installed, @".local\bin"));
+            File.WriteAllText(Path.Combine(installed, @".local\bin\claude"), "");
+            var access = Candidates.Scan(null, new[] { new WslPlace { Distro = "Test-1", Home = installed } }, Candidates.Kinds, false).Access.Single(a => a.Plan);
+            Assert(access.Runtime == "claude" && access.PlanAccount != null && access.PlanAccount == Candidates.PlanAccountIn("claude", installed), "The scan did not keep the agent's account.");
+        }
+
+        private static void Coordinators()
+        {
+            var names = new Dictionary<string, string>
+            {
+                { "claude", "claude" }, { " Claude Code ", "claude" }, { "codex", "openai" }, { "OpenAI", "openai" }, { "ChatGPT", "openai" }, { "antigravity\n", "antigravity" },
+                { "Antigravity CLI", "antigravity" }, { "Amazon Bedrock", "aws-bedrock" }, { "pi", "other" }, { "Other", "other" },
+            };
+            foreach (var name in names) Assert(Candidates.CoordinatorService(name.Key) == name.Value, "The coordinator \"" + name.Key + "\" was taken for " + (Candidates.CoordinatorService(name.Key) ?? "nobody") + ".");
+            foreach (var unknown in new[] { null, "", "  ", "nobody", "chat-gpt" }) Assert(Candidates.CoordinatorService(unknown) == null, "An unknown coordinator was accepted: " + unknown);
+
+            NetworkBackoff.Clear();
+            var now = DateTime.Now;
+            Func<string, string> reason = coordinator => ReasonFor(Candidates.Select(Fixture(now), Scan(), Asking(coordinator, "claude", "openai"), now), "openai", "gpt-a");
+            Assert(reason("nobody") == "coordinator_unknown" && reason(" ") == "coordinator_unknown", "A coordinator AI Meter does not know was offered a plan that may be its own.");
+            Assert(reason("ChatGPT ") == "same_plan_as_coordinator" && reason("other") == null, "A coordinator's name was not matched to its plan.");
         }
 
         private static void PlanOrder()

@@ -11,7 +11,7 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { readerFor, summarise } from "../scripts/lib/agents.mjs";
 import * as jobs from "../scripts/lib/jobs.mjs";
-import { checkSignIn, cleanEnvironment, coordinatorOf, judge } from "../scripts/lib/plan.mjs";
+import { checkSignIn, cleanEnvironment, coordinatorOf, coordinatorService, judge, planConsent } from "../scripts/lib/plan.mjs";
 import * as report from "../scripts/lib/report.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -80,6 +80,35 @@ test("the sign-in check accepts only a plan sign-in, and reads nothing else of t
   assert.equal((await checkSignIn(null, process.env)).ok, false, "no check means no plan agent");
   assert.equal((await checkSignIn({ program: join(here, "missing-program"), arguments: [] }, process.env)).ok, false);
   assert.equal(judge({ json_field: "authMethod", expect: "claude.ai" }, "not json", "").ok, false);
+});
+
+test("a status command that failed is no sign-in, even when it prints the text looked for", async () => {
+  const failing = (code, check) => checkSignIn({ program: process.execPath, arguments: ["-e", code], ...check }, process.env);
+  const google = { text: "(Google OAuth)" };
+  assert.deepEqual(await failing('console.log("Signed in (Google OAuth).")', google), { ok: true });
+  for (const code of ['console.log("Signed in (Google OAuth)."); process.exit(1)', 'console.error("error: the token for (Google OAuth) expired"); process.exit(1)']) {
+    const result = await failing(code, google);
+    assert.equal(result.ok, false, code);
+    assert.match(result.reason, /exit code 1/);
+  }
+  assert.equal((await failing('console.log(JSON.stringify({ authMethod: "claude.ai" })); process.exit(2)', { json_field: "authMethod", expect: "claude.ai" })).ok, false);
+  assert.match((await failing('console.log("(Google OAuth)"); setTimeout(() => process.kill(process.pid, "SIGKILL"), 200); setInterval(() => {}, 1000)', google)).reason, /check failed/);
+});
+
+test("a coordinator that names itself is recognised by any of its names, and an empty name leaves its client's", () => {
+  for (const name of ["openai", " OpenAI ", "chatgpt", "Codex", "codex-mcp-client"]) assert.equal(coordinatorService(name, "claude-code"), "openai", name);
+  for (const name of ["agy", "antigravity-client"]) assert.equal(coordinatorService(name, "claude-code"), "antigravity", name);
+  for (const name of [undefined, null, "", "  "]) assert.equal(coordinatorService(name, "codex"), "openai", "an empty name must not hide the client's own plan");
+  assert.equal(coordinatorService("cursor", "claude-code"), "cursor", "another service is passed on for AI Meter to judge");
+  assert.equal(coordinatorService("", "unknown"), null);
+});
+
+test("allow_plan names a plan, or says yes or no", () => {
+  for (const no of [undefined, null, "", false, "false"]) assert.equal(planConsent(no), false);
+  for (const yes of [true, "true", " True "]) assert.equal(planConsent(yes), true);
+  assert.equal(planConsent("openai"), "openai");
+  assert.equal(planConsent("ChatGPT"), "openai");
+  assert.equal(planConsent("Claude"), "claude");
 });
 
 test("the coordinator's service comes from its client name", () => {
@@ -267,6 +296,49 @@ test("Claude Code that turns to extra usage is stopped, and the task fails with 
   assert.match(job.error, /Stopped: Claude's extra usage/);
   assert.equal(job.summary.paid_request, true);
   assert.equal(calls().find((c) => c.tool === "release_capacity").arguments.outcome, "failed");
+  const { note } = report.full(job, jobs.root()).plan;
+  assert.match(note, /billed past the claude plan/);
+  assert.doesNotMatch(note, /not billed/, "a report must not deny the charge it reports");
+});
+
+test("the user's agreement to one plan never sends the task to another", async () => {
+  const place = [{ name: "x", where: "wsl" }];
+  const plans = (openai, google) => [
+    { service: "openai", runtime: "codex", places: place, status: openai ? "unavailable" : "ready", ...(openai ? { reason: openai } : {}), models: [], windows: [] },
+    { service: "antigravity", runtime: "antigravity", places: place, status: google ? "unavailable" : "ready", ...(google ? { reason: google } : {}), models: [], windows: [] },
+    { service: "claude", runtime: "claude", places: place, status: "unavailable", reason: "same_plan_as_coordinator", models: [], windows: [] },
+  ];
+  const run = async (scenario, options) => {
+    const { workspace, calls } = setUp(scenario);
+    const job = await jobs.wait(jobs.start({ task: "x", workspace, client: "claude-code", ...options }).id, 20);
+    return { job, claimed: calls().filter((c) => c.tool === "claim_capacity").map((c) => c.arguments.service) };
+  };
+
+  // AI Meter puts OpenAI first; the user agreed to Google's plan.
+  const named = await run({ candidates: [codex, antigravity], plans: plans() }, { allow_plan: "antigravity" });
+  assert.equal(named.job.status, "completed", named.job.error);
+  assert.deepEqual(named.claimed, ["antigravity"]);
+
+  // Theirs is signed in with an API key, or refuses the lease, or has no room left: the task stops and says what to ask.
+  const signedOut = await run({ candidates: [antigravity, codex], plans: plans(), sign_in: { antigravity: "apikey" } }, { allow_plan: "antigravity" });
+  const refused = await run({ candidates: [antigravity, codex], plans: plans(), refuse: ["antigravity:plan"] }, { allow_plan: "antigravity" });
+  const full = await run({ candidates: [codex], plans: plans(null, "plan_reserve") }, { allow_plan: "antigravity" });
+  for (const { job, claimed } of [signedOut, refused, full]) {
+    assert.equal(job.status, "failed");
+    assert.equal(claimed.includes("openai"), false, "the task went to a plan the user was not asked about");
+    assert.match(job.error, /agreement, named in allow_plan, .*openai/);
+  }
+
+  // true names no plan: with two in play it uses none, even when only one has room now.
+  const vague = await run({ candidates: [codex], plans: plans(null, "plan_reserve") }, { allow_plan: true });
+  assert.equal(vague.job.status, "failed");
+  assert.deepEqual(vague.claimed, []);
+  assert.match(vague.job.error, /does not say which plan .*openai or antigravity/);
+  const only = await run({ candidates: [codex], plans: plans(null, "plan_off_in_settings") }, { allow_plan: true });
+  assert.equal(only.job.status, "completed", only.job.error);
+
+  // Local and free models are still tried first.
+  assert.deepEqual((await run({ candidates: [free, antigravity], plans: plans() }, { allow_plan: "antigravity" })).claimed, ["openrouter"]);
 });
 
 test("every plan's room is shown without asking for plans, and a job that found nothing says which plan could take it", async () => {
@@ -281,7 +353,7 @@ test("every plan's room is shown without asking for plans, and a job that found 
   const { workspace, calls } = setUp({ plans });
   const job = await jobs.wait(jobs.start({ task: "x", workspace, client: "claude-code" }).id, 20);
   assert.equal(job.status, "failed");
-  assert.match(job.error, /user's agreement \(allow_plan\) .* room: openai; see plans/);
+  assert.match(job.error, /user's agreement, named in allow_plan, .* room: openai; see plans/);
   assert.deepEqual(report.full(job, jobs.root()).plans, plans);
   assert.equal(calls().some((c) => c.tool === "claim_capacity"), false, "showing a plan never uses it");
 

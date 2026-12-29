@@ -17,6 +17,8 @@ Two new services, the order of services in your hands, and OpenCode Go in every 
 - **Reasoning effort.** `delegate` takes an `effort`, from `minimal` to `max`. Each candidate lists the ones its model takes, and any other is refused instead of being ignored.
 - **What each task used.** The report says what the task drew on (`billing`) and how much room was left before and after it: the plan's windows, or the free requests or Neurons of the day where the service reports a count.
 - **Safe retries.** `delegate` takes a `client_request_id`. Calling again with the same key returns the job already started instead of starting a second one.
+- **Your yes is to one plan, on one account.** `allow_plan` now names the plan you agreed to, and a task never moves to another plan by itself. A plan is offered only where its agent is signed in to the account whose limits AI Meter reads: with two accounts, one on Windows and one in WSL, it is left out and the reason is given.
+- **Each session sees its own jobs.** `delegate_status` lists the current session's jobs and says how many others there are; `all` shows them too.
 
 ### Fixes
 - **OpenCode Go in every language.** Its description, sign-in texts and quota names were in English in Italian, Spanish, French, German and Portuguese.

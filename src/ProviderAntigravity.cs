@@ -229,6 +229,7 @@ namespace AIMeter
                     var u = Parse(d);
                     if (u == null) continue;
                     u.SignIn = NamesConsumer(signIn) ? planSignIn : null;
+                    u.PlanAccount = AccountOf(signIn);
                     return u;
                 }
                 return null;
@@ -347,6 +348,21 @@ namespace AIMeter
         internal static bool NamesConsumer(Dictionary<string, object> signIn)
         {
             return AccountTrack(signIn) == null || Json.Str(signIn, "auth_method") == "consumer";
+        }
+
+        /// <summary>The account Antigravity CLI's token files under a home folder are signed in to (Usage.PlanAccount); null without one. Credential Manager is not read here.</summary>
+        internal static string AccountIn(string home) { return AccountOf(FileSignIn(home)); }
+
+        /// <summary>
+        /// The key of a sign-in's Google account: its email or, in a document that names none, its refresh token, which
+        /// matches only that same sign-in. Null for a unified sign-in on another track than the consumer one, whose
+        /// quotas are not the plan's even under the same email.
+        /// </summary>
+        internal static string AccountOf(Dictionary<string, object> signIn)
+        {
+            string account = Json.Str(signIn, "id_token_email");
+            account = string.IsNullOrEmpty(account) ? Json.Str(Json.Obj(signIn, "token"), "refresh_token") : account.ToLowerInvariant();
+            return string.IsNullOrEmpty(account) || !NamesConsumer(signIn) ? null : HistoryStore.Hash(account);
         }
 
         /// <summary>

@@ -427,7 +427,7 @@ namespace AIMeter
             return response != null && (response.StatusCode == HttpStatusCode.Unauthorized || response.StatusCode == HttpStatusCode.Forbidden);
         }
 
-        private static Dictionary<string, object> JwtClaims(string jwt)
+        internal static Dictionary<string, object> JwtClaims(string jwt)
         {
             var parts = (jwt ?? "").Split('.');
             if (parts.Length < 2) return null;

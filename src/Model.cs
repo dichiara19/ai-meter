@@ -148,6 +148,12 @@ namespace AIMeter
         /// </summary>
         public string SignIn;
         /// <summary>
+        /// The opaque key of the account the sign-in behind these windows belongs to; null when that is not known. A task
+        /// may draw on the plan only where its agent is signed in to the same one (RuntimeAccess.PlanAccount): AI Meter
+        /// can read one account on Windows while the agent in WSL uses another.
+        /// </summary>
+        public string PlanAccount;
+        /// <summary>
         /// Every window belongs to an independent quota group named by its Suffix (Antigravity's "Gemini" and
         /// "Claude + GPT"): a model draws only on its own group's windows, and Short says nothing about which group.
         /// </summary>
@@ -159,7 +165,7 @@ namespace AIMeter
         /// <summary>Copy usage with additional windows, preserving the original provider response.</summary>
         public Usage With(IEnumerable<UsageWindow> extra)
         {
-            var u = new Usage { Source = Source, At = At, Identity = Identity, Breakdown = Breakdown, CreditsNote = CreditsNote, ExtraActive = ExtraActive, CreditsAvailable = CreditsAvailable, SignIn = SignIn, QuotaGroups = QuotaGroups, SpendNote = SpendNote, TodayModels = TodayModels };
+            var u = new Usage { Source = Source, At = At, Identity = Identity, Breakdown = Breakdown, CreditsNote = CreditsNote, ExtraActive = ExtraActive, CreditsAvailable = CreditsAvailable, SignIn = SignIn, PlanAccount = PlanAccount, QuotaGroups = QuotaGroups, SpendNote = SpendNote, TodayModels = TodayModels };
             u.Windows.AddRange(Windows);
             u.Windows.AddRange(extra);
             return u;
@@ -186,7 +192,7 @@ namespace AIMeter
         /// <summary>Return the same data marked as cached.</summary>
         public Usage AsCache()
         {
-            return new Usage { Windows = Windows, Idle = Idle, Source = "cache", At = At, Identity = Identity, Breakdown = Breakdown, CreditsNote = CreditsNote, ExtraActive = ExtraActive, CreditsAvailable = CreditsAvailable, SignIn = SignIn, QuotaGroups = QuotaGroups, SpendNote = SpendNote, TodayModels = TodayModels };
+            return new Usage { Windows = Windows, Idle = Idle, Source = "cache", At = At, Identity = Identity, Breakdown = Breakdown, CreditsNote = CreditsNote, ExtraActive = ExtraActive, CreditsAvailable = CreditsAvailable, SignIn = SignIn, PlanAccount = PlanAccount, QuotaGroups = QuotaGroups, SpendNote = SpendNote, TodayModels = TodayModels };
         }
     }
 

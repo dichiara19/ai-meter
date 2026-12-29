@@ -34,7 +34,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { canRead, readerFor, shortError, summarise } from "./agents.mjs";
 import { place, ToolError, withMeter } from "./meter.mjs";
-import { checkSignIn, cleanEnvironment, coordinatorOf, environmentFor, knowsPolicy } from "./plan.mjs";
+import { checkSignIn, cleanEnvironment, coordinatorService, environmentFor, knowsPolicy, planAgreedTo, planConsent, plansInPlay } from "./plan.mjs";
 import { keysRevision, managedSecrets, mentions, redact, settledRevision, uncoveredKeyChange, union } from "./secrets.mjs";
 import { shellFor } from "./shell.mjs";
 import { createSnapshot, createWorktree, describeChanges, isInsideWsl, removeSnapshot, repositoryOf, workspaceInsideWsl } from "./workspace.mjs";
@@ -163,10 +163,10 @@ export function start(options) {
     },
     allow_best_effort: options.allow_best_effort === true || options.allow_best_effort === "true",
     allow_free_tier: options.allow_free_tier === true || options.allow_free_tier === "true",
-    allow_plan: options.allow_plan === true || options.allow_plan === "true",
+    allow_plan: planConsent(options.allow_plan),
     // The service the coordinator runs on: AI Meter never offers its own plan. Said by the coordinator, or known from
     // the client that started the plugin (Claude Code, Codex).
-    coordinator: options.coordinator || coordinatorOf(options.client) || null,
+    coordinator: coordinatorService(options.coordinator, options.client),
   };
   // What makes two calls the same task: everything the job is made from, the task text included.
   const fingerprint = key === null ? null : createHash("sha256").update(JSON.stringify({ task: options.task, ...request })).digest("hex");
@@ -224,8 +224,9 @@ const requestFile = (key) => join(requests(), createHash("sha256").update(key).d
  * The job an earlier call with this idempotency key started, marked reused, or null when the key is new. A claim whose
  * job has not appeared yet belongs to a call still starting it: it is waited for a few seconds and never taken over
  * while the process that made it lives, since that call may still publish its job (a second start would run the task
- * twice). Only a claim whose owner has exited without publishing is given up, so the key can be used again. Throws when
- * the key was used for a different task, or when its owner is still starting the job.
+ * twice). Only a claim whose owner has exited without publishing is given up, so the key can be used again, and only one
+ * of the calls that find it so may remove it (giveUp): another could otherwise remove the claim made in its place.
+ * Throws when the key was used for a different task, or when its owner is still starting the job.
  */
 function requested(key, fingerprint) {
   const file = requestFile(key);
@@ -243,10 +244,30 @@ function requested(key, fingerprint) {
     sleepSync(200);
   }
   // A claim never readable is one whose writer died mid-write only once it is old; until then it may still be written.
-  const abandoned = claim ? !alive(claim.owner_pid) : Date.now() - statSync(file).mtimeMs > 60000;
-  if (!abandoned) throw new Error(`client_request_id "${key}" belongs to a call that is still starting its job. Try again with the same key.`);
-  rmSync(file, { force: true });
+  const written = statSync(file, { throwIfNoEntry: false })?.mtimeMs;
+  if (written === undefined) return null;
+  const abandoned = claim ? !alive(claim.owner_pid) : Date.now() - written > 60000;
+  // An owner that has exited publishes nothing more: a job seen now is the last word.
+  if (abandoned && claim && existsSync(join(folderOf(claim.job_id), "job.json"))) return { ...view(load(claim.job_id)), reused: true };
+  if (!abandoned || !giveUp(file, claim ? claim.job_id : "unreadable-" + Math.trunc(written))) {
+    throw new Error(`client_request_id "${key}" belongs to a call that is still starting its job. Try again with the same key.`);
+  }
   return null;
+}
+
+/**
+ * Remove an abandoned claim, once: the exclusive create of a mark named after that claim picks the call that may. False
+ * for the others, whose copy of the claim is out of date by the time they could act on it. The marks go with the claims (prune).
+ */
+function giveUp(file, claimed) {
+  try {
+    writeFileSync(file + "." + claimed + ".abandoned", String(process.pid), { flag: "wx" });
+  } catch (error) {
+    if (error.code === "EEXIST") return false;
+    throw error;
+  }
+  rmSync(file, { force: true });
+  return true;
 }
 
 /** Claim an idempotency key for job id. null once claimed; the earlier job when another call holds the key. */
@@ -402,8 +423,10 @@ async function choose(job, signal) {
       ...(job.allow_plan ? { include_plan: true } : {}),
       ...(job.coordinator ? { coordinator: job.coordinator } : {}),
     });
+    // Another plan than the one the user agreed to is not a candidate, even when theirs cannot take the task.
+    const agreed = planAgreedTo(job.allow_plan, found);
     const matches = (c) =>
-      (!wanted.model || c.model === wanted.model) && (!wanted.runtime || c.runtime.name === wanted.runtime) && (!wanted.where || c.runtime.where === wanted.where) &&
+      (c.billing !== "included_in_plan" || c.service === agreed) && (!wanted.model || c.model === wanted.model) && (!wanted.runtime || c.runtime.name === wanted.runtime) && (!wanted.where || c.runtime.where === wanted.where) &&
       (!wanted.distro || c.runtime.distro === wanted.distro) && (wanted.managed === undefined || Boolean(c.runtime.managed) === wanted.managed);
     const matching = [
       ...found.candidates.filter(matches),
@@ -523,8 +546,10 @@ async function choose(job, signal) {
 
     job.status = "failed";
     job.error = candidates.length ? "No candidate could be started; see skipped." : matching.length ? noEffort(wanted.effort, matching) : "No free candidate matches this task; see excluded.";
-    const offered = job.allow_plan ? [] : (found.plans || []).filter((p) => p.status === "needs_agreement").map((p) => p.service);
-    if (offered.length) job.error += " With the user's agreement (allow_plan) it could run on a subscription plan with room: " + offered.join(", ") + "; see plans.";
+    const inPlay = plansInPlay(found);
+    if (job.allow_plan === true && inPlay.length > 1) job.error += " allow_plan does not say which plan the user agreed to, so none was used: name it (" + inPlay.join(" or ") + ").";
+    const offered = (found.plans || []).filter((p) => (p.status === "needs_agreement" || p.status === "ready") && p.service !== agreed).map((p) => p.service);
+    if (offered.length) job.error += " With the user's agreement, named in allow_plan, it could run on a subscription plan with room: " + offered.join(", ") + "; see plans.";
     if (found.plans) job.plans = found.plans;
     if (!job.allow_best_effort && found.best_effort_available) job.best_effort_available = found.best_effort_available;
     job.excluded = found.excluded;
