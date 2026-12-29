@@ -21,15 +21,23 @@ import * as jobs from "./lib/jobs.mjs";
 import { withMeter } from "./lib/meter.mjs";
 import * as report from "./lib/report.mjs";
 
+const FLAGS = ["include_best_effort", "allow_best_effort", "include_free_tier", "allow_free_tier", "include_plan", "allow_plan", "managed"];
+
+/** The --options, by name, and the other arguments. A flag without a value, as in "--include-plan --service x", is true. */
 function options(args) {
   const named = {};
   const positional = [];
   for (let i = 0; i < args.length; i++) {
-    if (args[i].startsWith("--")) named[args[i].slice(2).replace(/-/g, "_")] = args[++i];
-    else positional.push(args[i]);
+    if (!args[i].startsWith("--")) {
+      positional.push(args[i]);
+      continue;
+    }
+    const name = args[i].slice(2).replace(/-/g, "_");
+    const bare = FLAGS.includes(name) && (args[i + 1] === undefined || args[i + 1].startsWith("--"));
+    named[name] = bare ? "true" : args[++i];
   }
   if (named.min_context) named.min_context = Number(named.min_context);
-  for (const flag of ["include_best_effort", "allow_best_effort", "include_free_tier", "allow_free_tier", "include_plan", "allow_plan", "managed"]) if (flag in named) named[flag] = named[flag] === "true";
+  for (const flag of FLAGS) if (flag in named) named[flag] = named[flag] === "true";
   return { named, positional };
 }
 

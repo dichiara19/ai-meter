@@ -41,6 +41,13 @@ Codex copies the plugin into `~/.codex/plugins/cache`; `codex plugin marketplace
 
 For the optional Codex reminder, review the plugin's [Stop hook](hooks/codex.json) and [script](scripts/codex-stop.mjs) in Codex before trusting it. A headless run needs trust set up beforehand. The blocking wait works without hook trust, including when you register only the MCP server.
 
+Codex asks before it starts or cancels a task; the other tools say that they only read, so it runs them without asking. `codex exec` cannot ask, and refuses instead: to delegate from it, approve the plugin's tools in `~/.codex/config.toml`:
+
+```toml
+[plugins."ai-meter@ai-meter".mcp_servers.ai-meter-delegate]
+default_tools_approval_mode = "approve"
+```
+
 **Antigravity CLI (`agy`):**
 
 ```bash
@@ -106,7 +113,7 @@ A job runs in its own worker process, so it outlives the call that started it.
   - `files_written`: the files written or edited by calls that did not fail;
   - `commands`: the commands run, with `ok`, `exit_code` when the agent reports it, and `output_tail`, the last 300 characters of the output, where test results and errors usually are.
 
-  Paths are relative to the task's folder, which shows as `.`. Only the last 30 calls and 10 commands are kept (`earlier_calls_left_out`, `earlier_commands_left_out`) and 50 file paths (`more_files_left_out`). `activity` never holds file contents, and holds a command's output only as that excerpt. A failed call is not a failed task: agents often try a command that does not match and go on.
+  Paths are relative to the task's folder, which shows as `.`. Only the last 30 calls and 10 commands are kept (`earlier_calls_left_out`, `earlier_commands_left_out`) and 50 file paths (`more_files_left_out`). `activity` never holds file contents, and holds a command's output only as that excerpt. A failed call is not a failed task: agents often try a command that does not match and go on. A completed task without any tool call carries the warning `agent_used_no_tools`: the agent opened no file, so its answer rests on the task's text alone.
 - `plan`, for a task on a subscription plan: the plan, the window it drew on, and the room before and after it (see *Your subscription plans*).
 - `room`, for a task on a free pool: the `pool`, and what it had left `before` the task (when its lease was taken) and `after` it, as `remaining` out of `limit` for the tightest limit (`binding_limit`), with `spendable` on a free tier. Only OpenRouter's free requests and Cloudflare's free Neurons have a known count; for other services `before` is `null`, and a local model has no `room`. When AI Meter's latest reading is older than the end of the task, `note` says that the room after may not count it.
 - `counters`: `outcome`, `requests` (`null` for Codex, which does not report them), `rate_limited`, tokens, `cost`, `paid_request`, `byok_fallback`, `billed` for a plan agent stopped for billed usage, and `error`. On a completed task, errors the agent recovered from, such as a `429` that Pi retried, are in `recovered_errors`: their `count` and the `last` one, shortened to the provider's message. They are still counted in `rate_limited`.

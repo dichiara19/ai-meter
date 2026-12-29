@@ -172,7 +172,7 @@ test("a WSL candidate's distribution goes back to describe_dispatch, and its war
   assert.equal(job.status, "completed");
   assert.equal(calls().find((c) => c.tool === "describe_dispatch").arguments.distro, "Ubuntu-24.04");
   assert.equal(job.candidate.distro, "Ubuntu-24.04");
-  assert.deepEqual(job.warnings, ["openrouter_byok_fallback"]);
+  assert.deepEqual(job.warnings, ["openrouter_byok_fallback", "agent_used_no_tools"]);
   assert.equal(job.summary.paid_request, false, "a zero price does not stop the agent");
 });
 
@@ -429,6 +429,9 @@ test("the MCP server lists its tools and runs a delegation", async () => {
 
     assert.equal((await answer(1)).result.serverInfo.name, "ai-meter-delegate");
     assert.deepEqual((await answer(2)).result.tools.map((t) => t.name), ["delegate", "delegate_result", "delegate_wait", "delegate_status", "delegate_cancel", "delegate_candidates"]);
+    // Codex asks the user before a tool that does not say it is read-only: only starting and cancelling a task are not.
+    assert.deepEqual((await answer(2)).result.tools.filter((t) => t.annotations.readOnlyHint !== true).map((t) => t.name), ["delegate", "delegate_cancel"]);
+    assert.equal((await answer(2)).result.tools[0].annotations.openWorldHint, true, "a task sends files to a provider");
     const delegated = (await answer(3)).result.structuredContent;
     assert.equal(delegated.status, "completed");
     assert.equal(delegated.answer, "echo: hi");
@@ -706,11 +709,22 @@ test("activity keeps the last calls and commands, and counts the earlier ones", 
   assert.equal(activity.earlier_commands_left_out, 35);
 });
 
-test("a run without tool calls has no activity", async () => {
+test("a completed run without tool calls has no activity, and says that the agent opened nothing", async () => {
   const { workspace } = setUp({ candidates: [pi] });
   const job = await jobs.wait(jobs.start({ task: "x", workspace }).id, 20);
   assert.equal(job.summary.activity, null);
   assert.equal(report.full(job, jobs.root()).activity, undefined);
+  assert.deepEqual(report.full(job, jobs.root()).warnings, ["agent_used_no_tools"]);
+});
+
+test("on the command line, a flag without a value is true, and true and false are still taken", () => {
+  const { calls } = setUp({ candidates: [pi] });
+  const cli = (...args) => execFileSync(process.execPath, [join(here, "..", "scripts", "delegate.mjs"), "candidates", ...args], { encoding: "utf8" });
+  cli("--include-plan", "--include-free-tier", "--service", "openrouter");
+  cli("--include-plan", "false", "--include-best-effort", "true");
+  const [bare, valued] = calls().filter((c) => c.tool === "list_candidates").map((c) => c.arguments);
+  assert.deepEqual(bare, { tools: true, include_plan: true, include_free_tier: true, service: "openrouter" });
+  assert.deepEqual(valued, { tools: true, include_plan: false, include_best_effort: true });
 });
 
 test("errors the agent recovered from are reported apart, so a completed task shows no error", async () => {
@@ -821,7 +835,7 @@ test("a managed Pi candidate is described as managed, and a read-only task says 
   const job = await jobs.wait(jobs.start({ task: "x", workspace }).id, 20);
 
   assert.equal(job.status, "completed", job.error || "");
-  assert.equal(job.warnings, undefined, "a missing auth.json gives nothing to redact");
+  assert.deepEqual(job.warnings, ["agent_used_no_tools"], "a missing auth.json gives nothing to redact");
   assert.equal(calls().find((c) => c.tool === "describe_dispatch").arguments.managed, true);
   assert.equal(calls().find((c) => c.tool === "claim_capacity").arguments.managed, true, "the claim names the managed copy too: AI Meter takes a call without it for the user's own Pi");
   assert.deepEqual(job.candidate, { service: "openrouter", model: "a:free", runtime: "pi", where: "windows", managed: true, pool: "openrouter:free" });
@@ -1090,7 +1104,7 @@ test("before the task, an odd count is waited out: the keys are read once AI Met
   await finished;
 
   assert.equal(job.status, "completed", job.error || "");
-  assert.equal(job.warnings, undefined);
+  assert.deepEqual(job.warnings, ["agent_used_no_tools"]);
 });
 
 test("before the task, a count that stays odd skips the managed candidate", async () => {
@@ -1294,7 +1308,7 @@ test("an agent that is not the managed copy is never redacted, whatever its answ
   const job = await jobs.wait(jobs.start({ task: keys[0], workspace }).id, 20);
 
   assert.equal(job.summary.answer, "echo: " + keys[0], "only the managed copy's keys are looked for");
-  assert.equal(job.warnings, undefined);
+  assert.deepEqual(job.warnings, ["agent_used_no_tools"]);
 });
 
 test("an agent that exits without explaining itself in its events gets its exit code and the start of its error output in the error", async () => {

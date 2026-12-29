@@ -191,8 +191,16 @@ namespace AIMeter
             return req.Plan ? PlanRefusal(service, req) : "plan_not_requested";
         }
 
-        /// <summary>Whether the coordinator runs on this service, so that a task on its plan would save nothing.</summary>
-        private static bool IsCoordinators(string service, Requirements req) { return string.Equals(req.Coordinator, service, StringComparison.OrdinalIgnoreCase); }
+        /// <summary>
+        /// Whether the coordinator runs on this service, so that a task on its plan would save nothing. A coordinator that
+        /// names its agent instead of its service (codex for openai) means the plan that agent runs on.
+        /// </summary>
+        private static bool IsCoordinators(string service, Requirements req)
+        {
+            if (string.Equals(req.Coordinator, service, StringComparison.OrdinalIgnoreCase)) return true;
+            var agent = Agents.All.FirstOrDefault(a => string.Equals(a.Id, req.Coordinator, StringComparison.OrdinalIgnoreCase));
+            return agent != null && agent.Plan != null && agent.Plan.Service == service;
+        }
 
         /// <summary>What keeps a plan from any task, whether or not this request asks for plans; null when nothing does.</summary>
         private static string PlanRefusal(string service, Requirements req)

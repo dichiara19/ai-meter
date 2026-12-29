@@ -323,6 +323,10 @@ namespace AIMeter
             Assert(ReasonFor(fromCodex, "openai", "gpt-a") == "same_plan_as_coordinator" &&
                 Order(fromCodex).Skip(1).SequenceEqual(new[] { "claude/sonnet@claude", "claude/opus@claude", "claude/fable@claude", "claude/haiku@claude" }),
                 "A coordinator in Codex must get Claude Code's models in the plan's order: " + string.Join(", ", Order(fromCodex)));
+            Assert(ReasonFor(Candidates.Select(Fixture(now), Scan(), Asking("Codex", "claude", "openai"), now), "openai", "gpt-a") == "same_plan_as_coordinator",
+                "A coordinator that named its agent, not its service, was offered its own plan.");
+            Assert(ReasonFor(Candidates.Select(Fixture(now), Scan(), Asking("pi", "claude", "openai"), now), "openai", "gpt-a") != "same_plan_as_coordinator",
+                "An agent without a plan was taken for a coordinator on one.");
             var claudeOnly = Candidates.Select(Fixture(now), Scan(), new Requirements { Tools = true, Plan = true, Coordinator = "openai", PlansAllowed = new[] { "claude" }, Service = "claude" }, now);
             Assert(claudeOnly.Chosen.All(c => c.Provider.Id == "claude") && claudeOnly.Chosen.Count == 4, "service did not narrow the plans.");
         }

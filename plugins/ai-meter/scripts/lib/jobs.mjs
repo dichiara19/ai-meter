@@ -683,6 +683,9 @@ async function runAgent(job, chosen, task, signal, guard) {
     job.warnings = [...new Set([...(job.warnings || []), "managed_key_check_failed"])];
   } else {
     job.summary = summary;
+    // Some models answer without opening a file, or say that they cannot (gpt-6-luna in Codex's read-only sandbox,
+    // 2026-12-29), and the agent still ends normally.
+    if (summary.outcome === "completed" && !summary.activity) job.warnings = [...new Set([...(job.warnings || []), "agent_used_no_tools"])];
     if (job.worktree) job.worktree = describeChanges(job.worktree);
   }
   try {

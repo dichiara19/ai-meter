@@ -16,8 +16,8 @@
     },
     "environment_policy": "clean",
     "arguments": {
-      "read_only": ["exec", "--json", "--ephemeral", "--ignore-user-config", "--ignore-rules", "--skip-git-repo-check", "--sandbox", "read-only", "-c", "forced_login_method=\"chatgpt\"", "-c", "project_doc_max_bytes=0", "-c", "skills.include_instructions=false", "--disable", "plugins", "--disable", "apps", "--disable", "hooks", "--disable", "memories", "--disable", "multi_agent", "-C", "{workspace}", "-m", "{model}"],
-      "modify": ["exec", "--json", "--ephemeral", "--ignore-user-config", "--ignore-rules", "--skip-git-repo-check", "--sandbox", "workspace-write", "-c", "forced_login_method=\"chatgpt\"", "-c", "project_doc_max_bytes=0", "-c", "skills.include_instructions=false", "--disable", "plugins", "--disable", "apps", "--disable", "hooks", "--disable", "memories", "--disable", "multi_agent", "-C", "{workspace}", "-m", "{model}"]
+      "read_only": ["exec", "--json", "--ephemeral", "--ignore-user-config", "--ignore-rules", "--skip-git-repo-check", "--sandbox", "read-only", "-c", "approval_policy=\"never\"", "-c", "forced_login_method=\"chatgpt\"", "-c", "project_doc_max_bytes=0", "-c", "skills.include_instructions=false", "--disable", "plugins", "--disable", "apps", "--disable", "hooks", "--disable", "memories", "--disable", "multi_agent", "-C", "{workspace}", "-m", "{model}"],
+      "modify": ["exec", "--json", "--ephemeral", "--ignore-user-config", "--ignore-rules", "--skip-git-repo-check", "--sandbox", "workspace-write", "-c", "approval_policy=\"never\"", "-c", "forced_login_method=\"chatgpt\"", "-c", "project_doc_max_bytes=0", "-c", "skills.include_instructions=false", "--disable", "plugins", "--disable", "apps", "--disable", "hooks", "--disable", "memories", "--disable", "multi_agent", "-C", "{workspace}", "-m", "{model}"]
     },
     "effort": { "arguments": ["-c", "model_reasoning_effort=\"{effort}\""], "levels": ["low", "medium", "high", "xhigh", "max"] },
     "output": {

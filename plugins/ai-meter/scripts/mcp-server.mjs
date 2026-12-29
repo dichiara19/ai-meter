@@ -49,9 +49,16 @@ const bestEffort = (verb) => ({
   description: verb + " best-effort candidates: models whose service states no price or capabilities, filled in from an agent's own model list. They may fail, stop or meet unstated limits. Only with the user's agreement. Default false.",
 });
 
+/**
+ * What a client may run without asking the user first: Codex asks before any tool that does not say it is read-only.
+ * delegate still asks, since the task and the files the agent reads go to the model's provider.
+ */
+const READS = { readOnlyHint: true, openWorldHint: false };
+
 const TOOLS = [
   {
     name: "delegate",
+    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
     description:
       "Hand a self-contained task to a coding agent on a local or free model (or, with allow_plan, on one of the user's subscription plans), chosen with AI Meter: the first candidate in AI Meter's order " +
       "whose agent can be started here and whose pool has room. Returns a job id at once. Follow next while the job runs. " +
@@ -85,11 +92,13 @@ const TOOLS = [
   },
   {
     name: "delegate_result",
+    annotations: READS,
     description: "A delegated job's report: status and duration, what the task drew on (candidate.billing) with the room before and after it (plan for a subscription plan, room for a free pool), the agent's answer, what the agent did (activity: its tool calls, files written, commands and their results, to check the answer against), requests and tokens, the change made by a modify task, and why candidates were skipped. On a running job, follow next instead of calling it again.",
     inputSchema: { type: "object", properties: { job_id: text("The job from delegate."), wait_seconds: waitSeconds }, required: ["job_id"] },
   },
   {
     name: "delegate_wait",
+    annotations: READS,
     description: `Wait up to ${MAXIMUM_WAIT_SECONDS} s for any of these jobs to end. Ended ones come with their full report. Only when you have no other work and cannot run wait_command in the background.`,
     inputSchema: {
       type: "object",
@@ -99,16 +108,19 @@ const TOOLS = [
   },
   {
     name: "delegate_status",
+    annotations: READS,
     description: "The latest delegated jobs, newest first, with status and candidate.",
     inputSchema: { type: "object", properties: { limit: integer("How many jobs, default 10.") } },
   },
   {
     name: "delegate_cancel",
+    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
     description: "Stop a delegated job's agent and release its capacity lease.",
     inputSchema: { type: "object", properties: { job_id: text("The job to stop.") }, required: ["job_id"] },
   },
   {
     name: "delegate_candidates",
+    annotations: READS,
     description: "Where a task could run now, from AI Meter: candidates in order (local, free, then plans when asked for), each with its context, reply size, efforts and why it stands there; each pool's room; plans, the room and reset of every subscription plan and whether a task could use it, always; why other models are left out and which agents were found. Starts nothing.",
     inputSchema: { type: "object", properties: { ...needs, include_best_effort: bestEffort("Also list"), include_free_tier: freeTier("Also list"), include_plan: plan("Also list"), coordinator } },
   },
