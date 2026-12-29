@@ -24,6 +24,30 @@ namespace AIMeter
             test("Codex without its program says so on its card", CodexWithoutProgram);
             test("A service that fails every cycle keeps its card with a notice and is logged once", FailingService);
             test("The Claude plan's API credits follow the plan, renew on their day and sum the cost report", ClaudeApiCredits);
+            test("A changed Claude plan is picked up from the sign-in and kept while the file names none", ClaudePlanChange);
+        }
+
+        private static void ClaudePlanChange()
+        {
+            string creds = Path.Combine(Settings.Folder, "claude-plan-test.json");
+            Directory.CreateDirectory(Settings.Folder);
+            var settings = new Settings();
+            var probe = new Probe(settings);
+            var provider = new ClaudeProvider(settings);
+
+            File.WriteAllText(creds, "{\"claudeAiOauth\":{\"subscriptionType\":\"pro\"}}");
+            Assert(provider.RefreshPlan(probe, creds) == "pro", "The plan was not read from the sign-in.");
+            File.WriteAllText(creds, "{\"claudeAiOauth\":{\"subscriptionType\":\"max\"}}");
+            // Both plans have the same length, and two quick writes can share a modification time.
+            File.SetLastWriteTimeUtc(creds, DateTime.UtcNow.AddMinutes(1));
+            using (new FileStream(creds, FileMode.Open, FileAccess.Read, FileShare.None))
+                Assert(provider.RefreshPlan(probe, creds) == "pro", "A locked sign-in cleared the last known plan.");
+            Assert(provider.RefreshPlan(probe, creds) == "max", "An upgraded plan was not picked up once the sign-in could be read.");
+            File.WriteAllText(creds, "{}");
+            Assert(provider.RefreshPlan(probe, creds) == "max", "A sign-in without a plan cleared the last known one.");
+            Assert(new ClaudeProvider(settings).RefreshPlan(new Probe(settings), creds) == "max", "The upgraded plan was not saved.");
+            File.Delete(creds);
+            Assert(provider.RefreshPlan(probe, creds) == "max", "A missing sign-in cleared the last known plan.");
         }
 
         private static void ClaudeApiCredits()
