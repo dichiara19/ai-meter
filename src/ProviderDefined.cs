@@ -908,14 +908,15 @@ namespace AIMeter
         /// change, so that Settings rebuilds when an extra key becomes needed, refused or settled even while no
         /// notice, hint or percent window changes.
         /// </summary>
-        internal static int ExtraKeyRevision;
+        private static int extraKeyRevision;
+        internal static int ExtraKeyRevision { get { lock (NeedsExtraKey) return extraKeyRevision; } }
 
         /// <summary>Offer a slot in Settings, bumping ExtraKeyRevision when the offer is new.</summary>
         private static void OfferSlot(string key)
         {
             lock (NeedsExtraKey)
             {
-                if (NeedsExtraKey.Add(key)) ExtraKeyRevision++;
+                if (NeedsExtraKey.Add(key)) extraKeyRevision++;
             }
         }
 
@@ -925,7 +926,7 @@ namespace AIMeter
             lock (NeedsExtraKey)
             {
                 bool changed = absent ? NeedsExtraKey.Add(key) : NeedsExtraKey.Remove(key);
-                if (changed) ExtraKeyRevision++;
+                if (changed) extraKeyRevision++;
             }
         }
 
@@ -936,7 +937,7 @@ namespace AIMeter
             {
                 bool changed = NeedsExtraKey.Remove(key);
                 changed |= refusedExtraKeys.Remove(key);
-                if (changed) ExtraKeyRevision++;
+                if (changed) extraKeyRevision++;
             }
         }
 
@@ -952,7 +953,7 @@ namespace AIMeter
                     refusedExtraKeys[key] = scope;
                     changed = true;
                 }
-                if (changed) ExtraKeyRevision++;
+                if (changed) extraKeyRevision++;
             }
         }
 
@@ -963,7 +964,7 @@ namespace AIMeter
             {
                 bool changed = NeedsExtraKey.Add(key);
                 changed |= refusedExtraKeys.Remove(key);
-                if (changed) ExtraKeyRevision++;
+                if (changed) extraKeyRevision++;
             }
         }
 
