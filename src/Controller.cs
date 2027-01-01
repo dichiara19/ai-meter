@@ -214,10 +214,12 @@ namespace AIMeter
             Notify(s);
             SyncManagedPiKeys();
             // Rebuild settings when the available service limits or a service's notice change, so that a key or value
-            // just saved there shows whether the service accepted it.
+            // just saved there shows whether the service accepted it. ExtraKeyRevision also rebuilds when an extra key
+            // becomes needed, refused or settled while no notice, hint or percent window changes.
             string keys = string.Join(",", s.Providers.Where(p => p.Usage != null).SelectMany(p => p.Usage.Windows.Where(w => w.HasPercent).Select(w => p.Id + "|" + w.Key)))
                         + "#" + string.Join(",", s.Providers.Where(p => p.Notice != null).Select(p => p.Id + "|" + p.Notice))
-                        + "@" + string.Join(",", s.Providers.Where(p => p.Hint != null).Select(p => p.Id + "|" + p.Hint));
+                        + "@" + string.Join(",", s.Providers.Where(p => p.Hint != null).Select(p => p.Id + "|" + p.Hint))
+                        + "$" + DefinedProvider.ExtraKeyRevision;
             if (keys != limitKeys)
             {
                 limitKeys = keys;

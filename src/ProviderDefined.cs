@@ -86,6 +86,11 @@ namespace AIMeter
             double interval = Json.Num(req, "interval") ?? 5;
             if (p.SavingPower) interval *= 3;
             if (signInRead != null) UseSignIn(req, interval);
+            // Drop the cached rows of an own-credential account whose key or request slots changed or disappeared
+            // while no request ran (the main request in backoff or failed), so a removed or replaced Token Plan key
+            // leaves no stale rows on the card. Runs before the backoff gate, without network access.
+            if (moreCredentials.Count > 0 && req != null && p.AllowNetwork && (DateTime.Now - fetchedAt).TotalMinutes >= interval)
+                ReconcileOwnAccounts();
             if (req != null && p.AllowNetwork && (DateTime.Now - fetchedAt).TotalMinutes >= interval && NetworkBackoff.Ready(D.Id))
             {
                 string token = Token();
@@ -355,11 +360,97 @@ namespace AIMeter
             return d.UsesKey ? FoundBeside(d, spec, SentCredential(d, d.Auth, null), KeyFinder.Find(d)) : null;
         }
 
+        /// <summary>
+        /// Resolve a slot's value as SlotValueOf does, and also return the discovered credential it came from, so that
+        /// a {key:named} slot whose "besideKey" names this slot reads its "beside" value from the same discovery, not
+        /// from a second lookup that a CLI account switch could have changed in between.
+        /// </summary>
+        private static string ResolveSlot(ServiceDefinition d, string slot, out KeyFinder.Found found)
+        {
+            found = null;
+            var spec = Json.Obj(Json.Obj(d.Raw, "keys"), slot);
+            string saved = ServiceDefinition.SlotText(spec, ApiKeys.Get(d.Id + "." + slot));
+            if (saved != null || spec == null) return saved;
+            var env = ServiceDefinition.Strings(spec, "env");
+            foreach (var name in env)
+            {
+                string v = ServiceDefinition.SlotText(spec, ServiceDefinition.Env(name));
+                if (v != null) return v;
+            }
+            var ids = ServiceDefinition.Strings(spec, "ids").ToList();
+            if (ids.Count > 0)
+            {
+                found = KeyFinder.Find(d, ids, env, key => ServiceDefinition.SlotText(spec, key));
+                return found == null ? null : found.Key;
+            }
+            string besideKey = Json.Str(spec, "besideKey");
+            if (besideKey != null)
+            {
+                var keySpec = Json.Obj(Json.Obj(d.Raw, "keys"), besideKey);
+                var keyIds = ServiceDefinition.Strings(keySpec, "ids").ToList();
+                string savedKey = SentCredential(d, keySpec, besideKey);
+                found = keyIds.Count > 0
+                    ? KeyFinder.Find(d, keyIds, ServiceDefinition.Strings(keySpec, "env"), BesideAccept(keySpec, savedKey))
+                    : KeyFinder.Find(d);
+                return FoundBeside(d, spec, savedKey, found);
+            }
+            if (d.UsesKey)
+            {
+                found = KeyFinder.Find(d);
+                return FoundBeside(d, spec, SentCredential(d, d.Auth, null), found);
+            }
+            return null;
+        }
+
+        /// <summary>
+        /// The value of a {key:named} slot whose "besideKey" names an own-credential slot already resolved. Saved and
+        /// environment values win, as in SlotValueOf; only the "beside" lookup reuses the resolved credential, reading
+        /// it from that exact discovery snapshot (ownFound) when discovered, or searching for that exact key (own)
+        /// when saved or named in the environment, so a CLI account switch cannot pair one key with another's address.
+        /// </summary>
+        private static string BesideResolvedSlot(ServiceDefinition d, string named, string own, KeyFinder.Found ownFound)
+        {
+            var spec = Json.Obj(Json.Obj(d.Raw, "keys"), named);
+            string saved = ServiceDefinition.SlotText(spec, ApiKeys.Get(d.Id + "." + named));
+            if (saved != null || spec == null) return saved;
+            var env = ServiceDefinition.Strings(spec, "env");
+            foreach (var name in env)
+            {
+                string v = ServiceDefinition.SlotText(spec, ServiceDefinition.Env(name));
+                if (v != null) return v;
+            }
+            var ids = ServiceDefinition.Strings(spec, "ids").ToList();
+            if (ids.Count > 0)
+            {
+                var found = KeyFinder.Find(d, ids, env, key => ServiceDefinition.SlotText(spec, key));
+                return found == null ? null : found.Key;
+            }
+            // The beside lookup reuses the own-credential resolution instead of looking the key up again.
+            if (ownFound != null) return FoundBeside(d, spec, null, ownFound);
+            if (own == null) return null;
+            string besideKey = Json.Str(spec, "besideKey");
+            var keySpec = Json.Obj(Json.Obj(d.Raw, "keys"), besideKey);
+            var keyIds = ServiceDefinition.Strings(keySpec, "ids").ToList();
+            var beside = keyIds.Count > 0
+                ? KeyFinder.Find(d, keyIds, ServiceDefinition.Strings(keySpec, "env"), BesideAccept(keySpec, own))
+                : KeyFinder.Find(d);
+            return FoundBeside(d, spec, own, beside);
+        }
+
         /// <summary>The credential the requests send when it is saved or named in the environment; null when a found one is in use.</summary>
         private static string SentCredential(ServiceDefinition d, Dictionary<string, object> spec, string slot)
         {
+            // A named slot prefers the key saved in Settings, as SlotValueOf does; the main credential (slot == null)
+            // prefers the environment, as Token() does.
+            if (slot != null)
+            {
+                string saved = AcceptKey(spec, ApiKeys.Get(d.Id + "." + slot));
+                if (saved != null) return saved;
+                foreach (var v in ServiceDefinition.Strings(spec, "env")) { string k = AcceptKey(spec, ServiceDefinition.Env(v)); if (k != null) return k; }
+                return null;
+            }
             foreach (var v in ServiceDefinition.Strings(spec, "env")) { string k = AcceptKey(spec, ServiceDefinition.Env(v)); if (k != null) return k; }
-            return AcceptKey(spec, slot == null ? ApiKeys.Get(d.Id) : ApiKeys.Get(d.Id + "." + slot));
+            return AcceptKey(spec, ApiKeys.Get(d.Id));
         }
 
         /// <summary>A key trimmed, and reduced to the "pattern" of its description when it has one: null when empty or not matching.</summary>
@@ -586,11 +677,7 @@ namespace AIMeter
             foreach (var slot in RequestSlots(req))
             {
                 bool absent = SlotValue(slot) == null;
-                lock (NeedsExtraKey)
-                {
-                    if (absent) NeedsExtraKey.Add(D.Id + "." + slot);
-                    else NeedsExtraKey.Remove(D.Id + "." + slot);
-                }
+                SetSlotAbsent(D.Id + "." + slot, absent);
                 if (absent && missing == null) missing = slot;
             }
             if (missing != null)
@@ -672,8 +759,12 @@ namespace AIMeter
                     // A key the main request refused says nothing about the accounts read with their own keys.
                     ReadOwnAccounts();
                 }
+                else
+                    // The main request failed without a refusal: an own-credential account whose key or slots changed
+                    // or disappeared drops its stale rows now, rather than waiting for the next successful main read.
+                    ReconcileOwnAccounts();
             }
-            catch (IOException) { }
+            catch (IOException) { ReconcileOwnAccounts(); }
         }
 
         private string SignInScope(SignInReading reading)
@@ -703,6 +794,77 @@ namespace AIMeter
         }
 
         private Dictionary<string, string> requestSlots;   // The extra slots resolved once for the request being sent, so that it sends what was checked.
+
+        /// <summary>
+        /// Drop the cached rows, backoff and Settings offers of an own-credential "more" entry whose credential or
+        /// request slots changed or disappeared while no request ran (the main request in backoff or failed), so that
+        /// a removed or replaced Token Plan key leaves no stale rows on the card. Runs without network access; the
+        /// next real FetchMore treats a reconciled entry as changed and reads it fresh.
+        /// </summary>
+        private void ReconcileOwnAccounts()
+        {
+            var list = Json.Items(D.Raw, "more").ToList();
+            var mainReq = Json.Obj(D.Raw, "request");
+            var mainSlots = mainReq != null ? RequestSlots(mainReq) : new List<string>();
+            for (int i = 0; i < list.Count; i++)
+            {
+                var spec = list[i];
+                if (!OwnCredentialEntry(spec)) continue;
+                var req = Json.Obj(spec, "request");
+                if (req == null) continue;
+                string previous;
+                if (!moreCredentials.TryGetValue(i, out previous)) continue;   // Never fetched: nothing stale to drop.
+                string slot = Json.Str(spec, "key");
+
+                // Resolve the credential and request slots as FetchMore does, without sending anything.
+                string own = SlotValue(slot);
+                var values = new Dictionary<string, string>();
+                var filled = new List<string>();
+                foreach (var named in RequestSlots(req)) { values[named] = SlotValue(named); filled.Add(named + "=" + (values[named] ?? "")); }
+                var gateValues = new List<string>();
+                foreach (var lg in Json.Items(spec, "limits"))
+                {
+                    string ls = Json.Str(lg, "limitSetting");
+                    if (ls == null) continue;
+                    double? resolved = ResolvedLimitSetting(ls);
+                    gateValues.Add(ls + "=" + (resolved ?? 0).ToString(CultureInfo.InvariantCulture));
+                }
+                string credential = own != null
+                    ? SpendTracker.Scope(D.Id, own, string.Join(";", gateValues.ToArray()) + "|" + string.Join(";", filled.ToArray()))
+                    : null;
+
+                bool missing = values.Any(kv => kv.Value == null);
+                if (own != null && !missing && credential == previous) continue;   // Unchanged: keep the cached rows.
+
+                // The credential changed or disappeared: drop the entry's cached rows, backoff, hints and problems,
+                // and the rows already merged into the card under its old account.
+                string oldAccount = null;
+                Usage cached;
+                if (moreCache.TryGetValue(i, out cached)) oldAccount = cached.Identity;
+                moreCache.Remove(i);
+                moreBlocked.Remove(i);
+                moreHints.Remove(i);
+                moreProblems.Remove(i);
+                moreCredentials.Remove(i);
+                if (oldAccount != null && live != null)
+                {
+                    live.Windows.RemoveAll(w => w.Account == oldAccount);
+                    if (live.Windows.Count == 0) live = null;
+                }
+
+                if (own == null)
+                {
+                    // The credential is gone: offer its slot, and settle any {key:named} slot of this request (the
+                    // cluster address beside a removed Token Plan key) that the main request does not also name.
+                    OfferSlotClearRefusal(D.Id + "." + slot);
+                    foreach (var named in RequestSlots(req))
+                    {
+                        if (named == slot || mainSlots.Contains(named)) continue;
+                        SettleSlot(named);
+                    }
+                }
+            }
+        }
 
         /// <summary>Forget the main account's rows, spending, budget and plan once its key is absent or refused.</summary>
         private void DropMainAccount()
@@ -741,14 +903,74 @@ namespace AIMeter
         /// <summary>The scope of the value a service refused, by slot ("mimo.plan"), so that another value is not taken for it. Guarded by NeedsExtraKey.</summary>
         private static readonly Dictionary<string, string> refusedExtraKeys = new Dictionary<string, string>();
 
-        /// <summary>Settings no longer offers the slot, and its value no longer counts as refused.</summary>
-        private void SettleSlot(string slot)
+        /// <summary>
+        /// A revision counter for NeedsExtraKey and refusedExtraKeys, bumped under lock (NeedsExtraKey) on every real
+        /// change, so that Settings rebuilds when an extra key becomes needed, refused or settled even while no
+        /// notice, hint or percent window changes.
+        /// </summary>
+        internal static int ExtraKeyRevision;
+
+        /// <summary>Offer a slot in Settings, bumping ExtraKeyRevision when the offer is new.</summary>
+        private static void OfferSlot(string key)
         {
             lock (NeedsExtraKey)
             {
-                NeedsExtraKey.Remove(D.Id + "." + slot);
-                refusedExtraKeys.Remove(D.Id + "." + slot);
+                if (NeedsExtraKey.Add(key)) ExtraKeyRevision++;
             }
+        }
+
+        /// <summary>Offer or stop offering a slot according to whether its value is absent, bumping ExtraKeyRevision on change.</summary>
+        private static void SetSlotAbsent(string key, bool absent)
+        {
+            lock (NeedsExtraKey)
+            {
+                bool changed = absent ? NeedsExtraKey.Add(key) : NeedsExtraKey.Remove(key);
+                if (changed) ExtraKeyRevision++;
+            }
+        }
+
+        /// <summary>Stop offering a slot and clear its refusal, bumping ExtraKeyRevision when either changes.</summary>
+        private static void SettleSlotKey(string key)
+        {
+            lock (NeedsExtraKey)
+            {
+                bool changed = NeedsExtraKey.Remove(key);
+                changed |= refusedExtraKeys.Remove(key);
+                if (changed) ExtraKeyRevision++;
+            }
+        }
+
+        /// <summary>Record the scope of a refused credential for a slot, bumping ExtraKeyRevision on change.</summary>
+        private static void RefuseSlotKey(string key, string scope)
+        {
+            lock (NeedsExtraKey)
+            {
+                bool changed = NeedsExtraKey.Add(key);
+                string previous;
+                if (!refusedExtraKeys.TryGetValue(key, out previous) || previous != scope)
+                {
+                    refusedExtraKeys[key] = scope;
+                    changed = true;
+                }
+                if (changed) ExtraKeyRevision++;
+            }
+        }
+
+        /// <summary>Offer a slot and clear any refusal recorded for it, bumping ExtraKeyRevision once when either changes.</summary>
+        private static void OfferSlotClearRefusal(string key)
+        {
+            lock (NeedsExtraKey)
+            {
+                bool changed = NeedsExtraKey.Add(key);
+                changed |= refusedExtraKeys.Remove(key);
+                if (changed) ExtraKeyRevision++;
+            }
+        }
+
+        /// <summary>Settings no longer offers the slot, and its value no longer counts as refused.</summary>
+        private void SettleSlot(string slot)
+        {
+            SettleSlotKey(D.Id + "." + slot);
         }
 
         /// <summary>
@@ -768,6 +990,25 @@ namespace AIMeter
         private static string RefusedNotice(Dictionary<string, object> slotSpec)
         {
             return Json.Str(slotSpec, "notice") ?? "The API key was not accepted: check it in Settings";
+        }
+
+        /// <summary>
+        /// What Settings says of a slot's value, saved or discovered: a saved value keeps SavedSlotNotice's behaviour;
+        /// a discovered one the service refused says so, and any other discovered value shows the slot's description,
+        /// so that the "Add key…" button still offers an override.
+        /// </summary>
+        internal static string SlotNotice(ServiceDefinition d, string slot, bool saved)
+        {
+            if (saved) return SavedSlotNotice(d, slot);
+            var spec = Json.Obj(Json.Obj(d.Raw, "keys"), slot);
+            string value = SlotValueOf(d, slot);
+            if (value != null)
+            {
+                string refused;
+                lock (NeedsExtraKey) refusedExtraKeys.TryGetValue(d.Id + "." + slot, out refused);
+                if (refused == SpendTracker.Scope(d.Id, value, "")) return RefusedNotice(spec);
+            }
+            return Json.Str(spec, "description") ?? "";
         }
 
         /// <summary>
@@ -809,10 +1050,12 @@ namespace AIMeter
                 var slotSpec = slot != null ? Json.Obj(Json.Obj(D.Raw, "keys"), slot) : null;
                 bool ownCredential = OwnCredentialEntry(spec);
                 string own = null;
+                KeyFinder.Found ownFound = null;
                 if (ownCredential)
                 {
-                    // A slot with "ids" is a credential of its own: it never falls back to the main credential.
-                    own = SlotValue(slot);
+                    // A slot with "ids" is a credential of its own: it never falls back to the main credential. Resolve
+                    // it together with its discovery source, so a {key:named} slot beside it reads from the same snapshot.
+                    own = ResolveSlot(D, slot, out ownFound);
                     if (own == null)
                     {
                         moreCache.Remove(i);
@@ -820,8 +1063,16 @@ namespace AIMeter
                         moreBlocked.Remove(i);
                         moreHints.Remove(i);
                         moreProblems.Remove(i);
-                        SettleSlot(slot);
-                        lock (NeedsExtraKey) NeedsExtraKey.Add(D.Id + "." + slot);
+                        OfferSlotClearRefusal(D.Id + "." + slot);
+                        // A {key:named} slot of this request (the cluster address beside a removed Token Plan key) is
+                        // no longer needed either, unless the main request names it too.
+                        var mainReq = Json.Obj(D.Raw, "request");
+                        var mainSlots = mainReq != null ? RequestSlots(mainReq) : new List<string>();
+                        foreach (var named in RequestSlots(req))
+                        {
+                            if (named == slot || mainSlots.Contains(named)) continue;
+                            SettleSlot(named);
+                        }
                         continue;
                     }
                 }
@@ -832,10 +1083,18 @@ namespace AIMeter
                     if (slot != null) own = ApiKeys.Get(D.Id + "." + slot);
                 }
                 // The values the request names are resolved once, so that what was checked is what is sent, and a changed
-                // address counts as a changed credential: its cached rows and its refusal backoff start again.
+                // address counts as a changed credential: its cached rows and its refusal backoff start again. A slot
+                // whose "besideKey" names the own-credential slot reads from the same discovery snapshot, not a second lookup.
                 var values = new Dictionary<string, string>();
                 var filled = new List<string>();
-                foreach (var named in RequestSlots(req)) { values[named] = SlotValue(named); filled.Add(named + "=" + (values[named] ?? "")); }
+                foreach (var named in RequestSlots(req))
+                {
+                    var namedSpec = Json.Obj(Json.Obj(D.Raw, "keys"), named);
+                    values[named] = ownCredential && Json.Str(namedSpec, "besideKey") == slot
+                        ? BesideResolvedSlot(D, named, own, ownFound)
+                        : SlotValue(named);
+                    filled.Add(named + "=" + (values[named] ?? ""));
+                }
                 string credential = SpendTracker.Scope(D.Id, own ?? token, string.Join(";", gateValues.ToArray()) + "|" + string.Join(";", filled.ToArray()));
                 string previous;
                 if (!moreCredentials.TryGetValue(i, out previous) || previous != credential)
@@ -868,11 +1127,7 @@ namespace AIMeter
                 foreach (var named in values)
                 {
                     bool absent = named.Value == null;
-                    lock (NeedsExtraKey)
-                    {
-                        if (absent) NeedsExtraKey.Add(D.Id + "." + named.Key);
-                        else NeedsExtraKey.Remove(D.Id + "." + named.Key);
-                    }
+                    SetSlotAbsent(D.Id + "." + named.Key, absent);
                     if (absent && missing == null) missing = named.Key;
                 }
                 if (missing != null)
@@ -925,11 +1180,10 @@ namespace AIMeter
                     {
                         moreBlocked[i] = DateTime.Now.AddHours(own == null ? 6 : 1);
                         if (slot != null)
-                            lock (NeedsExtraKey)
-                            {
-                                NeedsExtraKey.Add(D.Id + "." + slot);
-                                if (own != null) refusedExtraKeys[D.Id + "." + slot] = SpendTracker.Scope(D.Id, own, "");
-                            }
+                        {
+                            if (own != null) RefuseSlotKey(D.Id + "." + slot, SpendTracker.Scope(D.Id, own, ""));
+                            else OfferSlot(D.Id + "." + slot);
+                        }
                         if (ownCredential)
                         {
                             // The rows were read with the key now refused: kept as cached, they would hide the refusal.

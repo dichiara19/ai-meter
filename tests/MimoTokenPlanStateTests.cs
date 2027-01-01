@@ -21,6 +21,11 @@ namespace AIMeter
             test("A Token Plan key refused after a good reading drops its rows, says so through its backoff and recovers with a new key", RevokedPlanKeyDropsItsRows);
             test("A Token Plan key refused after a good reading leaves the pay-as-you-go account as it was", RevokedPlanKeyKeepsPayAsYouGo);
             test("A temporary Token Plan failure after a good reading keeps its cached rows and asks for no key", TemporaryPlanFailureKeepsRows);
+            test("A removed Token Plan key drops its rows during a pay-as-you-go backoff and a main-request failure", RemovedPlanKeyDropsRowsDuringBackoff);
+            test("ExtraKeyRevision moves when a slot is offered, refused and settled, and not on a no-op refresh", ExtraKeyRevisionTracksChanges);
+            test("A saved slot key wins over the environment for the beside lookup, and a discovered key keeps its own address", BesideKeyPrecedenceAndPairing);
+            test("A refused discovered Token Plan key shows the refusal notice in Settings beside Add key", RefusedDiscoveredKeyShowsNotice);
+            test("Removing the Token Plan key clears the cluster address offer", RemovedPlanKeyClearsBaseOffer);
         }
 
         /// <summary>Runs with the given MiMo keys saved, key discovery off and no offer, refusal or backoff left from another test.</summary>
@@ -342,6 +347,222 @@ namespace AIMeter
                         }
                     });
             }
+        }
+
+        // ------------------------------------------------------------ review fixes: reconciliation, revision, beside, notices
+
+        /// <summary>Collect with network allowed, so ReconcileOwnAccounts runs before the backoff gate; the backoff
+        /// itself keeps Fetch from sending anything.</summary>
+        private static ProviderState CollectNetwork(DefinedProvider p)
+        {
+            typeof(AgentCosts).GetField("scannedAt", Private).SetValue(null, DateTime.Now);
+            p.InvalidateNetwork();   // Age fetchedAt so the due tick reconciles at once.
+            return p.Collect(new Probe(Settings.Current) { AllowNetwork = true });
+        }
+
+        private static bool IsPlanRow(UsageWindow w)
+        {
+            return w.Label == "Plan credits" || w.Label == "Credits left" || w.Label == "Monthly credits";
+        }
+
+        private static void RemovedPlanKeyDropsRowsDuringBackoff()
+        {
+            // Both accounts work, then the pay-as-you-go request is rate-limited: the Token Plan rows must still drop
+            // when their key is removed, because Collect reconciles before the backoff gate.
+            int paygStatus = 200;
+            using (var payg = new Recorder(PaygAnswer, path => paygStatus))
+            using (var plan = new Recorder(Sample))
+                WithKeys(PayAsYouGoKey, TokenPlanKey("ams"), plan.Url + "/v1", () =>
+                {
+                    var p = Provider(payg.Url);
+                    Fetch(p, Token(p));
+                    Assert(Live(p).Windows.Count == 8, "The fixture did not start with both accounts.");
+
+                    paygStatus = 429;
+                    Fetch(p, Token(p));   // The main request is rate-limited; backoff holds the next one.
+                    Assert(!NetworkBackoff.Ready("mimo"), "The fixture did not enter pay-as-you-go backoff.");
+                    Assert(Live(p).Windows.Count == 8, "The rate limit dropped rows it should have kept.");
+
+                    ApiKeys.Remove("mimo.plan");
+                    ApiKeys.Remove("mimo.base");
+                    var state = CollectNetwork(p);
+                    Assert(state.Usage == null || !state.Usage.Windows.Any(IsPlanRow),
+                        "The removed Token Plan key left its rows on the card during pay-as-you-go backoff.");
+                    lock (plan.Requests) Assert(plan.Requests.Count == 1, "The backoff sent another Token Plan request.");
+                });
+
+            // The same reconciliation runs in Fetch's catch block when the main request fails with a non-refusal error.
+            int status = 200;
+            using (var payg = new Recorder(PaygAnswer, path => status))
+            using (var plan = new Recorder(Sample))
+                WithKeys(PayAsYouGoKey, TokenPlanKey("ams"), plan.Url + "/v1", () =>
+                {
+                    var p = Provider(payg.Url);
+                    Fetch(p, Token(p));
+                    Assert(Live(p).Windows.Count == 8, "The fixture did not start with both accounts.");
+
+                    status = 500;
+                    ApiKeys.Remove("mimo.plan");
+                    ApiKeys.Remove("mimo.base");
+                    Fetch(p, Token(p));   // The main request fails; Fetch's catch reconciles the removed plan key.
+                    var live = Live(p);
+                    Assert(live == null || !live.Windows.Any(IsPlanRow),
+                        "The removed Token Plan key left its rows after a main-request failure.");
+                });
+        }
+
+        private static void ExtraKeyRevisionTracksChanges()
+        {
+            ClearOffers();
+            using (var payg = new Recorder(PaygAnswer))
+            using (new WithoutDiscovery())
+            {
+                ApiKeys.Save("mimo", PayAsYouGoKey);
+                try
+                {
+                    var p = Provider(payg.Url);
+                    int before = DefinedProvider.ExtraKeyRevision;
+
+                    // A missing plan key offers the slot: the revision moves.
+                    Fetch(p, Token(p));
+                    lock (DefinedProvider.NeedsExtraKey)
+                        Assert(DefinedProvider.NeedsExtraKey.Contains("mimo.plan"), "The plan slot was not offered.");
+                    Assert(DefinedProvider.ExtraKeyRevision > before, "Offering a slot did not move ExtraKeyRevision.");
+
+                    // A no-op refresh (same absent key) does not move it again.
+                    before = DefinedProvider.ExtraKeyRevision;
+                    Fetch(p, Token(p));
+                    Assert(DefinedProvider.ExtraKeyRevision == before, "A no-op refresh moved ExtraKeyRevision.");
+
+                    // A refused key moves it again.
+                    int status = 401;
+                    using (var plan = new Recorder(Sample, path => status))
+                    {
+                        ApiKeys.Save("mimo.plan", TokenPlanKey("ams"));
+                        ApiKeys.Save("mimo.base", plan.Url + "/v1");
+                        before = DefinedProvider.ExtraKeyRevision;
+                        Fetch(p, Token(p));
+                        Assert(DefinedProvider.ExtraKeyRevision > before, "Refusing a key did not move ExtraKeyRevision.");
+
+                        // Settling the slot (a good answer) moves it again.
+                        status = 200;
+                        EndPlanRefusalBackoff(p);
+                        before = DefinedProvider.ExtraKeyRevision;
+                        Fetch(p, Token(p));
+                        Assert(DefinedProvider.ExtraKeyRevision > before, "Settling a slot did not move ExtraKeyRevision.");
+                    }
+                }
+                finally
+                {
+                    ApiKeys.Remove("mimo");
+                    ApiKeys.Remove("mimo.plan");
+                    ApiKeys.Remove("mimo.base");
+                    ClearOffers();
+                }
+            }
+        }
+
+        private static void BesideKeyPrecedenceAndPairing()
+        {
+            // SentCredential prefers the saved key over the environment for a named slot, as SlotValueOf does,
+            // while the main credential (slot == null) prefers the environment, as Token() does. Build the slot
+            // spec inline: the shipped MiMo "plan" slot names no environment variable of its own.
+            var d = Definition();
+            var spec = new Dictionary<string, object>
+            {
+                { "env", new[] { "MIMO_TEST_PLAN" } },
+                { "pattern", "^tp-\\S+$" },
+            };
+            Environment.SetEnvironmentVariable("MIMO_TEST_PLAN", TokenPlanKey("cn"), EnvironmentVariableTarget.Process);
+            Environment.SetEnvironmentVariable("MIMO_TEST_MAIN", PayAsYouGoKey, EnvironmentVariableTarget.Process);
+            try
+            {
+                var sentCredential = typeof(DefinedProvider).GetMethod("SentCredential", Private);
+
+                // Saved key wins over env for a named slot.
+                ApiKeys.Save("mimo.plan", TokenPlanKey("sgp"));
+                try
+                {
+                    var sent = sentCredential.Invoke(null, new object[] { d, spec, "plan" }) as string;
+                    Assert(sent == TokenPlanKey("sgp"), "A named slot preferred the environment over the saved key: " + sent);
+                }
+                finally { ApiKeys.Remove("mimo.plan"); }
+
+                // Without a saved key, the environment wins for a named slot.
+                var fromEnv = sentCredential.Invoke(null, new object[] { d, spec, "plan" }) as string;
+                Assert(fromEnv == TokenPlanKey("cn"), "A named slot did not fall back to the environment: " + fromEnv);
+
+                // The main credential (slot == null) still prefers the environment, as Token() does.
+                var authSpec = new Dictionary<string, object> { { "env", new[] { "MIMO_TEST_MAIN" } } };
+                ApiKeys.Save("mimo", "sk-" + new string('1', 48));
+                try
+                {
+                    var main = sentCredential.Invoke(null, new object[] { d, authSpec, null }) as string;
+                    Assert(main == PayAsYouGoKey, "The main credential preferred the saved key over the environment: " + main);
+                }
+                finally { ApiKeys.Remove("mimo"); }
+            }
+            finally
+            {
+                Environment.SetEnvironmentVariable("MIMO_TEST_PLAN", null, EnvironmentVariableTarget.Process);
+                Environment.SetEnvironmentVariable("MIMO_TEST_MAIN", null, EnvironmentVariableTarget.Process);
+            }
+
+            // A discovered key and its beside address come from the same snapshot.
+            var baseSpec = Json.Obj(Json.Obj(d.Raw, "keys"), "base");
+            var planSpec = Json.Obj(Json.Obj(d.Raw, "keys"), "plan");
+            string home = Home(@".local\share\mimocode\auth.json",
+                AuthJson("xiaomi-token-plan-ams", TokenPlanKey("ams"), ClusterBase("ams")));
+            var found = KeyFinder.SearchAll(d, ServiceDefinition.Strings(planSpec, "ids"), null, home, true).First();
+            Assert(DefinedProvider.FoundBeside(d, baseSpec, null, found) == ClusterBase("ams"),
+                "The address was not read beside the discovered key's own entry.");
+        }
+
+        private static void RefusedDiscoveredKeyShowsNotice()
+        {
+            // SlotNotice with saved=true matches SavedSlotNotice; with saved=false it resolves the effective
+            // credential and reports a refusal recorded for that very scope.
+            var d = Definition();
+            ClearOffers();
+            int status = 401;
+            using (var payg = new Recorder(PaygAnswer))
+            using (var plan = new Recorder(Sample, path => status))
+                WithKeys(PayAsYouGoKey, TokenPlanKey("ams"), plan.Url + "/v1", () =>
+                {
+                    var p = Provider(payg.Url);
+                    Fetch(p, Token(p));
+                    Assert(SaysRefused(SettingsTexts(d)), "A refused plan key was not shown as refused in Settings.");
+                    Assert(DefinedProvider.SlotNotice(d, "plan", true) == DefinedProvider.SavedSlotNotice(d, "plan"),
+                        "SlotNotice(saved:true) diverged from SavedSlotNotice.");
+
+                    // The refused scope is recorded; SlotNotice(saved:false) resolves the same saved value through
+                    // SlotValueOf and must report the same refusal, not the generic description.
+                    var notice = DefinedProvider.SlotNotice(d, "plan", false);
+                    Assert(notice != null && notice.Contains("not accepted"),
+                        "SlotNotice(saved:false) did not report the refusal for the resolved credential: " + notice);
+                });
+        }
+
+        private static void RemovedPlanKeyClearsBaseOffer()
+        {
+            ClearOffers();
+            using (var payg = new Recorder(PaygAnswer))
+            using (var plan = new Recorder(Sample))
+                WithKeys(PayAsYouGoKey, TokenPlanKey("ams"), null, () =>
+                {
+                    var p = Provider(payg.Url);
+                    // A plan key without a cluster address offers "mimo.base".
+                    Fetch(p, Token(p));
+                    lock (DefinedProvider.NeedsExtraKey)
+                        Assert(DefinedProvider.NeedsExtraKey.Contains("mimo.base"), "The cluster address was not offered.");
+
+                    // Removing the plan key settles the dependent "mimo.base" offer too.
+                    ApiKeys.Remove("mimo.plan");
+                    Fetch(p, Token(p));
+                    lock (DefinedProvider.NeedsExtraKey)
+                        Assert(!DefinedProvider.NeedsExtraKey.Contains("mimo.base"),
+                            "Removing the Token Plan key left the cluster address offered.");
+                });
         }
     }
 }

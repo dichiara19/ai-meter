@@ -615,9 +615,10 @@ namespace AIMeter
                     bool needed;
                     lock (DefinedProvider.NeedsExtraKey) needed = DefinedProvider.NeedsExtraKey.Contains(d.Id + "." + slot);
                     if (!saved && !needed) continue;
-                    // A saved value that cannot be used says what it needs, not just "Saved".
+                    // A saved value that cannot be used says what it needs, not just "Saved"; a discovered value the
+                    // service refused says so too, while the "Add key…" button still offers an override.
                     rows.Add(Row(null, L.T(Json.Str(spec, "label") ?? slot),
-                        L.T(saved ? DefinedProvider.SavedSlotNotice(d, slot) ?? "Saved" : Json.Str(spec, "description") ?? ""),
+                        L.T(saved ? DefinedProvider.SavedSlotNotice(d, slot) ?? "Saved" : DefinedProvider.SlotNotice(d, slot, false)),
                         saved ? Button(L.T("Remove"), () => { ApiKeys.Remove(d.Id + "." + slot); C.RefreshNow(); Build(); }, false)
                               : Button(L.T("Add key…"), () => C.EnterApiKey(d, slot), true)));
                 }
