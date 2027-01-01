@@ -43,6 +43,23 @@ namespace AIMeter
         private sealed class Entry { public DateTime At; public Found Value; }
         private static readonly Dictionary<string, Entry> cache = new Dictionary<string, Entry>();
 
+#if AIMETER_TEST
+        /// <summary>A fixture searched instead of the user's own home, and how many homes have been searched.</summary>
+        internal static string TestHome;
+        internal static int Searches;
+#endif
+
+        private static string WindowsHome
+        {
+            get
+            {
+#if AIMETER_TEST
+                if (TestHome != null) return TestHome;
+#endif
+                return Probe.Home;
+            }
+        }
+
         /// <summary>Return the first discovered key accepted by the main key's pattern, rereading files at most once per minute.</summary>
         public static Found Find(ServiceDefinition d)
         {
@@ -54,7 +71,7 @@ namespace AIMeter
                 Entry e;
                 if (cache.TryGetValue(cacheKey, out e) && (DateTime.Now - e.At).TotalSeconds < 60) return e.Value;
             }
-            Found f = Search(d, Probe.Home, false) ?? (wsl != null ? Search(d, wsl, true) : null);
+            Found f = Search(d, WindowsHome, false) ?? (wsl != null ? Search(d, wsl, true) : null);
             lock (cache) cache[cacheKey] = new Entry { At = DateTime.Now, Value = f };
             return f;
         }
@@ -75,7 +92,7 @@ namespace AIMeter
             var idList = ids.ToList();
             var envList = env != null ? env.ToList() : new List<string>();
             string wsl = Probe.WslHomeUp;
-            return SearchAccepted(d, idList, envList, Probe.Home, false, accept)
+            return SearchAccepted(d, idList, envList, WindowsHome, false, accept)
                 ?? (wsl != null ? SearchAccepted(d, idList, envList, wsl, true, accept) : null);
         }
 
@@ -111,6 +128,9 @@ namespace AIMeter
         /// <summary>Keys in one home under the given ids and variable names, lazily: taking the first one reads no further files.</summary>
         internal static IEnumerable<Found> SearchAll(ServiceDefinition d, IEnumerable<string> ids, IEnumerable<string> env, string home, bool wsl)
         {
+#if AIMETER_TEST
+            Searches++;
+#endif
             var idList = ids.ToList();
             var envList = env != null ? env.ToList() : new List<string>();
             string where = wsl ? " (WSL)" : "";

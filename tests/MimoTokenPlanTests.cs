@@ -43,6 +43,7 @@ namespace AIMeter
             test("A changed pay-as-you-go key keeps the Token Plan's cached rows through its own backoff", MainKeyChangeKeepsPlanCache);
             test("A changed Token Plan key starts with a clean backoff after a rate limit", ChangedPlanKeyAfterRateLimit);
             RegisterStates(test);
+            RegisterOutages(test);
         }
 
         private const BindingFlags Private = BindingFlags.Instance | BindingFlags.Static | BindingFlags.NonPublic;
@@ -162,6 +163,8 @@ namespace AIMeter
             {
                 DefinedProvider.NeedsExtraKey.Remove("mimo.plan");
                 DefinedProvider.NeedsExtraKey.Remove("mimo.base");
+                var refused = (Dictionary<string, string>)typeof(DefinedProvider).GetField("refusedExtraKeys", Private).GetValue(null);
+                refused.Remove("mimo.plan");
             }
         }
 
