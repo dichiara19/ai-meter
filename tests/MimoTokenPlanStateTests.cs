@@ -18,6 +18,9 @@ namespace AIMeter
             test("A plan-only card says when the Token Plan answers without usage", PlanWithoutUsage);
             test("A pay-as-you-go answer without a balance still reads the Token Plan", AnswerWithoutBalanceKeepsPlan);
             test("A plan-only card with only cached rows reports a cached reading of their own time", PlanOutageReportsCache);
+            test("A Token Plan key refused after a good reading drops its rows, says so through its backoff and recovers with a new key", RevokedPlanKeyDropsItsRows);
+            test("A Token Plan key refused after a good reading leaves the pay-as-you-go account as it was", RevokedPlanKeyKeepsPayAsYouGo);
+            test("A temporary Token Plan failure after a good reading keeps its cached rows and asks for no key", TemporaryPlanFailureKeepsRows);
         }
 
         /// <summary>Runs with the given MiMo keys saved, key discovery off and no offer, refusal or backoff left from another test.</summary>
@@ -225,6 +228,120 @@ namespace AIMeter
                     Fetch(p, null);
                     Assert(Collect(p).Usage.Source == "live" && Live(p).Windows.All(w => !w.CachedAt.HasValue), "The reading did not become live again.");
                 });
+        }
+
+        /// <summary>Lets the Token Plan's refusal backoff pass, without waiting for its hour.</summary>
+        private static void EndPlanRefusalBackoff(DefinedProvider p)
+        {
+            var blocked = (Dictionary<int, DateTime>)typeof(DefinedProvider).GetField("moreBlocked", Private).GetValue(p);
+            Assert(blocked.Count == 1, "The refused Token Plan key was not held back.");
+            blocked[blocked.Keys.Single()] = DateTime.Now.AddMinutes(-1);
+        }
+
+        private static void AssertPlanRefusalShown(DefinedProvider p, string when)
+        {
+            var state = Collect(p);
+            Assert(state.Usage == null, "The rows of a refused Token Plan key stayed on the card " + when + ".");
+            Assert(state.NeedsLogin && state.Notice == L.T("The Token Plan key was not accepted: check it in Settings under Token Plan key.") && state.Fix == "slot:plan",
+                "The card did not say that the Token Plan key was refused " + when + ": " + state.Notice);
+            Assert(SaysRefused(SettingsTexts(Definition())), "Settings showed the refused Token Plan key as saved " + when + ".");
+        }
+
+        private static void RevokedPlanKeyDropsItsRows()
+        {
+            foreach (int refusal in new[] { 401, 403 })
+            {
+                int status = 200;
+                using (var plan = new Recorder(Sample, path => status))
+                    WithKeys(null, TokenPlanKey("ams"), plan.Url + "/v1", () =>
+                    {
+                        var p = Provider(plan.Url);
+                        Fetch(p, null);
+                        Assert(Collect(p).Usage.Windows.Count == 3 && !Collect(p).NeedsLogin, "The fixture did not start with the plan's rows.");
+
+                        status = refusal;
+                        Fetch(p, null);
+                        AssertPlanRefusalShown(p, "after a " + refusal);
+
+                        // While the refused key waits, neither its rows nor a clean card come back.
+                        Fetch(p, null);
+                        lock (plan.Requests) Assert(plan.Requests.Count == 2, "The refused key was sent again at once.");
+                        AssertPlanRefusalShown(p, "during the backoff of a " + refusal);
+
+                        // An outage at the next try says nothing new about the key: the refusal stands.
+                        EndPlanRefusalBackoff(p);
+                        status = 500;
+                        Fetch(p, null);
+                        lock (plan.Requests) Assert(plan.Requests.Count == 3, "The refused key was not tried again after its backoff.");
+                        AssertPlanRefusalShown(p, "after an outage that followed a " + refusal);
+
+                        // A new key is read at once, whatever the old key's refusal blocked.
+                        status = refusal;
+                        EndPlanRefusalBackoff(p);
+                        Fetch(p, null);
+                        status = 200;
+                        ApiKeys.Save("mimo.plan", TokenPlanKey("sgp"));
+                        Fetch(p, null);
+                        var state = Collect(p);
+                        Assert(state.Usage != null && state.Usage.Source == "live" && state.Usage.Windows.Count == 3 && state.Usage.Windows.All(w => !w.CachedAt.HasValue),
+                            "A new Token Plan key did not bring live rows back after a " + refusal + ".");
+                        Assert(!state.NeedsLogin && state.Notice == null && !SaysRefused(SettingsTexts(Definition())), "The old key's refusal outlived it: " + state.Notice);
+                    });
+            }
+        }
+
+        private static void RevokedPlanKeyKeepsPayAsYouGo()
+        {
+            int status = 200;
+            using (var payg = new Recorder(PaygAnswer))
+            using (var plan = new Recorder(Sample, path => status))
+                WithKeys(PayAsYouGoKey, TokenPlanKey("ams"), plan.Url + "/v1", () =>
+                {
+                    var p = Provider(payg.Url);
+                    Fetch(p, Token(p));
+                    Assert(Live(p).Windows.Count == 8, "The fixture did not start with both accounts.");
+
+                    status = 401;
+                    for (int read = 0; read < 2; read++)   // The refusal, then a read during its backoff.
+                    {
+                        Fetch(p, Token(p));
+                        var live = Live(p);
+                        Assert(live.Windows.Count == 5 && live.Windows.All(w => !w.CachedAt.HasValue) && !live.Windows.Any(w => w.Label == "Plan credits"),
+                            "The plan's refusal kept its rows, or dropped the pay-as-you-go ones: " + live.Windows.Count);
+                        Assert(Spend(p) != null && Problem(p) == null && !Collect(p).NeedsLogin, "The plan's refusal disturbed the pay-as-you-go account.");
+                        Assert(SaysRefused(SettingsTexts(Definition())), "Settings did not say that the plan key was refused.");
+                    }
+                    lock (plan.Requests) Assert(plan.Requests.Count == 2, "The refused key was sent again at once.");
+                    lock (payg.Requests) Assert(payg.Requests.Count == 9, "The plan's refusal held back the pay-as-you-go requests: " + payg.Requests.Count);
+
+                    status = 200;
+                    ApiKeys.Save("mimo.plan", TokenPlanKey("sgp"));
+                    Fetch(p, Token(p));
+                    Assert(Live(p).Windows.Count == 8 && Live(p).Windows.All(w => !w.CachedAt.HasValue), "A new plan key did not bring its rows back.");
+                });
+        }
+
+        private static void TemporaryPlanFailureKeepsRows()
+        {
+            foreach (int failure in new[] { 429, 500, 503 })
+            {
+                int status = 200;
+                using (var plan = new Recorder(Sample, path => status))
+                    WithKeys(null, TokenPlanKey("ams"), plan.Url + "/v1", () =>
+                    {
+                        var p = Provider(plan.Url);
+                        Fetch(p, null);
+                        status = failure;
+                        for (int read = 0; read < 2; read++)
+                        {
+                            Fetch(p, null);
+                            var state = Collect(p);
+                            Assert(state.Usage != null && state.Usage.Source == "cache" && state.Usage.Windows.Count == 3 && state.Usage.Windows.All(w => w.CachedAt.HasValue),
+                                "A " + failure + " dropped the plan's cached rows.");
+                            Assert(!state.NeedsLogin && state.Notice == null && !SaysRefused(SettingsTexts(Definition())), "A " + failure + " asked for another key: " + state.Notice);
+                        }
+                    });
+            }
         }
     }
 }

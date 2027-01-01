@@ -775,7 +775,8 @@ namespace AIMeter
         /// saved slot key or the main credential; cache each response independently. An entry whose own credential, or
         /// whose request names a {key:slot} value that is missing, is not sent at all: its stale rows are dropped and
         /// Settings offers the slot. After authentication failures, retry the main credential after six hours or an
-        /// extra key after one hour. Changing the credential an entry uses invalidates its cached response and backoff.
+        /// extra key after one hour. A refused credential of its own also drops the rows read with it; a rate limit or an
+        /// outage keeps them as cached. Changing the credential an entry uses invalidates its cached response and backoff.
         /// </summary>
         private void FetchMore(string token)
         {
@@ -929,7 +930,12 @@ namespace AIMeter
                                 NeedsExtraKey.Add(D.Id + "." + slot);
                                 if (own != null) refusedExtraKeys[D.Id + "." + slot] = SpendTracker.Scope(D.Id, own, "");
                             }
-                        if (ownCredential) moreProblems[i] = new KeyValuePair<string, string>(slot, RefusedNotice(slotSpec));
+                        if (ownCredential)
+                        {
+                            // The rows were read with the key now refused: kept as cached, they would hide the refusal.
+                            moreCache.Remove(i);
+                            moreProblems[i] = new KeyValuePair<string, string>(slot, RefusedNotice(slotSpec));
+                        }
                         else moreProblems.Remove(i);
                     }
                     else NoteUnreachable(i, req, e.Response != null);
