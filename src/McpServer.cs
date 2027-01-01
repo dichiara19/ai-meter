@@ -1204,12 +1204,17 @@ namespace AIMeter
         private static List<object> Suggest(IEnumerable<ProviderState> providers)
         {
             var rows = new List<Tuple<double?, bool, string, Dictionary<string, object>>>();
-            foreach (var p in providers.Where(x => x.Models == null && (x.Usage != null || x.Catalogue != null) && !x.NeedsLogin))
+            // A service that needs a sign-in is left out, whatever it still shows (a signed-out Claude's API credits),
+            // unless its rows are fresh and read with another credential that works (the MiMo Token Plan beside a
+            // refused pay-as-you-go key).
+            foreach (var p in providers.Where(x => x.Models == null && (x.Usage != null || x.Catalogue != null)
+                && (!x.NeedsLogin || (x.OwnAccountRows && x.Usage != null && x.Usage.Source != "cache"))))
             {
                 var tight = p.Usage == null ? null : Ui.Tightest(p.Usage);
                 int free = p.Catalogue == null ? 0 : p.Catalogue.Models.Count(m => m.Free == null || m.Free.Confirmed);
                 if (tight == null && free == 0) continue;
                 var d = Service(p);
+                if (p.NeedsLogin) d["needs_sign_in"] = true;
                 double? room = tight == null ? (double?)null : p.Usage.Room(tight);
                 if (tight != null)
                 {
