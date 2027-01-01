@@ -1204,10 +1204,11 @@ namespace AIMeter
         private static List<object> Suggest(IEnumerable<ProviderState> providers)
         {
             var rows = new List<Tuple<double?, bool, string, Dictionary<string, object>>>();
-            // A service whose main credential was refused can still show fresh rows read with a credential of its own
-            // (the MiMo Token Plan beside a refused pay-as-you-go key); only one with no fresh reading is dropped.
+            // A service that needs a sign-in is left out, whatever it still shows (a signed-out Claude's API credits),
+            // unless its rows are fresh and read with another credential that works (the MiMo Token Plan beside a
+            // refused pay-as-you-go key).
             foreach (var p in providers.Where(x => x.Models == null && (x.Usage != null || x.Catalogue != null)
-                && !(x.NeedsLogin && (x.Usage == null || x.Usage.Source == "cache"))))
+                && (!x.NeedsLogin || (x.OwnAccountRows && x.Usage != null && x.Usage.Source != "cache"))))
             {
                 var tight = p.Usage == null ? null : Ui.Tightest(p.Usage);
                 int free = p.Catalogue == null ? 0 : p.Catalogue.Models.Count(m => m.Free == null || m.Free.Confirmed);

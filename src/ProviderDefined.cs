@@ -117,6 +117,7 @@ namespace AIMeter
                 // An account of its own can still show rows when the main credential is refused. Keep those rows, but
                 // do not let them hide the refusal or turn the service's connection status into a false "Connected".
                 st.NeedsLogin = true;
+                st.OwnAccountRows = live != null;
                 st.Notice = L.T(problem);
                 st.Fix = problemFix;
             }
@@ -562,9 +563,11 @@ namespace AIMeter
                 // Additional requests with a credential of their own still run without a main reading: a Token Plan
                 // beside an absent pay-as-you-go account then shows alone, without the notice. The main account's
                 // spending and budget must not survive on that plan-only card.
+                DropMainAccount();
                 ReadOwnAccounts();
                 // An account with its own credential that failed says what it needs; the absent main key's notice would
-                // send a Token Plan subscriber looking for a pay-as-you-go key.
+                // send a Token Plan subscriber looking for a pay-as-you-go key. One that only could not be read this
+                // time, as after a 429 or a 5xx, needs nothing: the card waits for its first reading.
                 var ownProblem = moreProblems.Values.FirstOrDefault();
                 if (live == null && ownProblem.Key != null)
                 {
@@ -573,7 +576,7 @@ namespace AIMeter
                 }
                 else
                 {
-                    problem = live == null ? Json.Str(D.Auth, "notice") ?? (D.UsesKey ? "Add your API key in Settings to see your usage" : "Sign in to see your usage") : null;
+                    problem = live == null && !HasOwnAccount ? Json.Str(D.Auth, "notice") ?? (D.UsesKey ? "Add your API key in Settings to see your usage" : "Sign in to see your usage") : null;
                     problemFix = null;
                 }
                 return;
@@ -654,7 +657,9 @@ namespace AIMeter
                     spendScope = SpendTracker.Scope(D.Id, token, spend.Currency);
                     SpendTracker.Record(spendScope, spend.Total, spend.Balance);
                 }
+                // An answer without a reading says nothing about the accounts read with their own keys either.
                 if (live != null) FetchMore(token);
+                else ReadOwnAccounts();
             }
             catch (WebException e)
             {
@@ -663,8 +668,7 @@ namespace AIMeter
                 {
                     problem = Json.Str(D.Auth, "refusedNotice") ?? Json.Str(D.Auth, "notice") ?? (D.UsesKey ? "The API key was not accepted: check it in Settings" : "Sign-in expired: sign in again");
                     problemFix = null;
-                    live = null;
-                    usageDoc = null;
+                    DropMainAccount();
                     // A key the main request refused says nothing about the accounts read with their own keys.
                     ReadOwnAccounts();
                 }
@@ -691,26 +695,80 @@ namespace AIMeter
             var slotSpec = slot != null ? Json.Obj(Json.Obj(D.Raw, "keys"), slot) : null;
             return slot != null && ServiceDefinition.Strings(slotSpec, "ids").Any();
         }
+
+        /// <summary>Whether a "more" entry has a credential of its own in use, whatever its last request answered.</summary>
+        private bool HasOwnAccount
+        {
+            get { return Json.Items(D.Raw, "more").Where((spec, i) => OwnCredentialEntry(spec) && moreCredentials.ContainsKey(i)).Any(); }
+        }
+
         private Dictionary<string, string> requestSlots;   // The extra slots resolved once for the request being sent, so that it sends what was checked.
 
-        /// <summary>
-        /// The additional requests that have a credential of their own, for a card whose main request gave no reading:
-        /// without a key, or with one refused. The main account's rows, spending and budget are dropped; each remaining
-        /// row keeps its own account identity. The caller decides whether an absent or refused main key leaves a notice.
-        /// </summary>
-        private void ReadOwnAccounts()
+        /// <summary>Forget the main account's rows, spending, budget and plan once its key is absent or refused.</summary>
+        private void DropMainAccount()
         {
+            live = null;
             usageDoc = null;
             spend = null;
             spendScope = null;
             plan = null;
+        }
+
+        /// <summary>
+        /// The additional requests that have a credential of their own, for a card whose main request gave no reading:
+        /// without a key, with one refused, or with an answer that has no usage. Each row keeps its own account
+        /// identity. When every row is an earlier answer, the reading is a cached one of the latest row's time. The
+        /// caller decides whether the main request leaves a notice.
+        /// </summary>
+        private void ReadOwnAccounts()
+        {
             live = new Usage { Source = "live", At = DateTime.Now };
             FetchMore(null);
             if (live.Windows.Count == 0) live = null;
+            else if (live.Windows.All(w => w.CachedAt.HasValue))
+            {
+                live.Source = "cache";
+                live.At = live.Windows.Max(w => w.CachedAt.Value);
+            }
         }
 
-        /// <summary>Extra credential slots to offer in Settings after authentication is rejected or a value is missing.</summary>
+        /// <summary>
+        /// Extra credential slots to offer in Settings after authentication is rejected or a value is missing. It does
+        /// not say which of the two: a value saved since may not have been sent yet (see SavedSlotNotice).
+        /// </summary>
         public static readonly HashSet<string> NeedsExtraKey = new HashSet<string>();
+
+        /// <summary>The scope of the value a service refused, by slot ("mimo.plan"), so that another value is not taken for it. Guarded by NeedsExtraKey.</summary>
+        private static readonly Dictionary<string, string> refusedExtraKeys = new Dictionary<string, string>();
+
+        /// <summary>Settings no longer offers the slot, and its value no longer counts as refused.</summary>
+        private void SettleSlot(string slot)
+        {
+            lock (NeedsExtraKey)
+            {
+                NeedsExtraKey.Remove(D.Id + "." + slot);
+                refusedExtraKeys.Remove(D.Id + "." + slot);
+            }
+        }
+
+        /// <summary>
+        /// What Settings says of a value saved for a slot that cannot be used: one the service refused, or one that does
+        /// not match the slot's "pattern". Null for a usable value, one that was not sent yet included.
+        /// </summary>
+        internal static string SavedSlotNotice(ServiceDefinition d, string slot)
+        {
+            var spec = Json.Obj(Json.Obj(d.Raw, "keys"), slot);
+            string value = ServiceDefinition.SlotText(spec, ApiKeys.Get(d.Id + "." + slot));
+            if (value == null) return Json.Str(spec, "notice") ?? Json.Str(spec, "description");
+            string refused;
+            lock (NeedsExtraKey) refusedExtraKeys.TryGetValue(d.Id + "." + slot, out refused);
+            return refused == SpendTracker.Scope(d.Id, value, "") ? RefusedNotice(spec) : null;
+        }
+
+        private static string RefusedNotice(Dictionary<string, object> slotSpec)
+        {
+            return Json.Str(slotSpec, "notice") ?? "The API key was not accepted: check it in Settings";
+        }
 
         /// <summary>
         /// Fetch additional usage, an entry whose "key" slot has "ids" with that credential alone, the others with the
@@ -757,9 +815,11 @@ namespace AIMeter
                     if (own == null)
                     {
                         moreCache.Remove(i);
+                        moreCredentials.Remove(i);
                         moreBlocked.Remove(i);
                         moreHints.Remove(i);
                         moreProblems.Remove(i);
+                        SettleSlot(slot);
                         lock (NeedsExtraKey) NeedsExtraKey.Add(D.Id + "." + slot);
                         continue;
                     }
@@ -784,6 +844,8 @@ namespace AIMeter
                     moreBlocked.Remove(i);
                     moreHints.Remove(i);
                     moreProblems.Remove(i);
+                    // The offer and the refusal were about the credential before this one.
+                    if (ownCredential) SettleSlot(slot);
                 }
                 // A rate limit on an account with its own credential must not stop the main account's requests. The
                 // credential in this scope also makes a changed key or address start with a clean backoff.
@@ -850,8 +912,10 @@ namespace AIMeter
                     else if (parsed != null || specLimits.Any(sg => Json.Str(sg, "limitSetting") != null)) moreCache.Remove(i);
                     moreBlocked.Remove(i);
                     moreHints.Remove(i);
-                    moreProblems.Remove(i);
-                    if (slot != null) lock (NeedsExtraKey) NeedsExtraKey.Remove(D.Id + "." + slot);
+                    if (ownCredential && extra == null)
+                        moreProblems[i] = new KeyValuePair<string, string>(slot, "The service answered without usage data");
+                    else moreProblems.Remove(i);
+                    if (slot != null) SettleSlot(slot);
                 }
                 catch (WebException e)
                 {
@@ -859,10 +923,13 @@ namespace AIMeter
                     if (Refused(e))
                     {
                         moreBlocked[i] = DateTime.Now.AddHours(own == null ? 6 : 1);
-                        if (slot != null) lock (NeedsExtraKey) NeedsExtraKey.Add(D.Id + "." + slot);
-                        if (ownCredential)
-                            moreProblems[i] = new KeyValuePair<string, string>(slot,
-                                Json.Str(slotSpec, "notice") ?? "The API key was not accepted: check it in Settings");
+                        if (slot != null)
+                            lock (NeedsExtraKey)
+                            {
+                                NeedsExtraKey.Add(D.Id + "." + slot);
+                                if (own != null) refusedExtraKeys[D.Id + "." + slot] = SpendTracker.Scope(D.Id, own, "");
+                            }
+                        if (ownCredential) moreProblems[i] = new KeyValuePair<string, string>(slot, RefusedNotice(slotSpec));
                         else moreProblems.Remove(i);
                     }
                     else NoteUnreachable(i, req, e.Response != null);

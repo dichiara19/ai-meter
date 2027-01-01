@@ -15,7 +15,7 @@ using System.Windows.Controls;
 namespace AIMeter
 {
     /// <summary>The Token Plan rows of the Xiaomi MiMo card (providers\mimo.json) against the endpoint's answer shape, and the keys the MiMo Code CLI keeps.</summary>
-    internal static class MimoTokenPlanTests
+    internal static partial class MimoTokenPlanTests
     {
         internal static void Register(Action<string, Action> test)
         {
@@ -42,6 +42,7 @@ namespace AIMeter
             test("A plan-only card whose Token Plan failed says what the plan needs, not a pay-as-you-go key", PlanFailureNotice);
             test("A changed pay-as-you-go key keeps the Token Plan's cached rows through its own backoff", MainKeyChangeKeepsPlanCache);
             test("A changed Token Plan key starts with a clean backoff after a rate limit", ChangedPlanKeyAfterRateLimit);
+            RegisterStates(test);
         }
 
         private const BindingFlags Private = BindingFlags.Instance | BindingFlags.Static | BindingFlags.NonPublic;

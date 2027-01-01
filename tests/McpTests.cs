@@ -26,6 +26,7 @@ namespace AIMeter
             test("A refresh before the first reading whose time ends with that reading reports the services still reading as timed out", ColdStartNoTimeLeft);
             test("suggest_service reports unknown room as unknown and ranks it after known room", SuggestUnknown);
             test("suggest_service keeps a service whose own account reads on after its main key was refused", SuggestRefusedMain);
+            test("suggest_service leaves out a signed-out Claude that only shows its API credits", SuggestSignedOutClaude);
             test("Retry-After is read as seconds or an HTTP date and capped", RetryAfter);
             test("MCP relay and pipe carry requests from a separate process", Relay);
             test("A client that disconnects abruptly leaves the MCP pipe serving", AbruptDisconnect);
@@ -407,7 +408,7 @@ namespace AIMeter
         private static void SuggestRefusedMain()
         {
             var snap = new Snapshot();
-            var mimo = new ProviderState { Id = "mimo", Name = "Xiaomi MiMo", NeedsLogin = true, Notice = "The key was not accepted" };
+            var mimo = new ProviderState { Id = "mimo", Name = "Xiaomi MiMo", NeedsLogin = true, OwnAccountRows = true, Notice = "The key was not accepted" };
             mimo.Usage = new Usage { Source = "live", At = DateTime.Now };
             mimo.Usage.Windows.Add(new UsageWindow { Label = "Plan credits", Short = UsageWindow.ShortMonth, Used = 10, ResetsAt = DateTime.Now.AddDays(2) });
             snap.Providers.Add(mimo);
@@ -424,6 +425,25 @@ namespace AIMeter
             mimo.Usage.Windows.Add(new UsageWindow { Label = "Plan credits", Short = UsageWindow.ShortMonth, Used = 10 });
             rows = ((IList)CallTool(server, "suggest_service", "{}")["services"]).OfType<Dictionary<string, object>>().ToList();
             Assert(!rows.Any(r => Json.Str(r, "service") == "mimo"), "A service with only a cached reading was suggested despite needing sign-in.");
+        }
+
+        private static void SuggestSignedOutClaude()
+        {
+            var snap = new Snapshot();
+            // As ClaudeProvider builds it: the Admin key's row alone, live, while the account itself needs a sign-in.
+            var claude = new ProviderState { Id = "claude", Name = "Claude", NeedsLogin = true, Notice = "Connect your account for real-time limits" };
+            claude.Usage = new Usage { Source = "live", At = DateTime.Now };
+            claude.Usage.Windows.Add(new UsageWindow { Label = "API credits", Short = "$", Used = 0, Spent = new Money { Used = 0, Limit = 100, Currency = "USD" }, ResetsAt = DateTime.Now.AddDays(9) });
+            var codex = new ProviderState { Id = "openai", Name = "Codex", Usage = new Usage { Source = "live", At = DateTime.Now } };
+            codex.Usage.Windows.Add(new UsageWindow { Label = "Week", Short = UsageWindow.ShortWeek, Used = 60 });
+            snap.Providers.Add(claude);
+            snap.Providers.Add(codex);
+            var server = new McpServer(() => snap, () => false);
+
+            Func<string> order = () => string.Join(",", ((IList)CallTool(server, "suggest_service", "{}")["services"]).OfType<Dictionary<string, object>>().Select(r => Json.Str(r, "service")).ToArray());
+            Assert(order() == "openai", "A signed-out Claude was suggested on its API credits: " + order());
+            claude.NeedsLogin = false;
+            Assert(order() == "claude,openai", "A signed-in Claude was not suggested: " + order());
         }
 
         private static void RetryAfter()

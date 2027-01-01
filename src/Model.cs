@@ -213,6 +213,8 @@ namespace AIMeter
         /// <summary>A slow read of this service is running in the background (BackgroundRead): a refresh waits for it.</summary>
         public bool Refreshing;
         public bool NeedsLogin;
+        /// <summary>While NeedsLogin: whether Usage comes from another credential that works, such as a Token Plan's, so its room can be used.</summary>
+        public bool OwnAccountRows;
         public bool CanSignIn;    // Whether the notice offers a sign-in action managed by AI Meter.
         /// <summary>
         /// What that action opens for a definition-based service: null for its API key, "slot:" and the name of an
